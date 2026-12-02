@@ -368,6 +368,7 @@ public static class Cli
             Print(host.Err, error.Message);
             return 2;
         }
+        settings.ApplySettling();
         var scheduled = args.Flag("--scheduled");
         var log = Logger.Create(settings.LogFile, host.Echo && !scheduled ? host.Out : null, stampEcho: false);
 
@@ -474,6 +475,20 @@ public static class Cli
                 return Triage.PreviewForward(settings, new Mailbox(graph, WriteDoor.Refusing().Mail), args.Positional, args.Value("--rule"),
                     line => Print(host.Out, line));   // 1.28.0: reads only, without the run lock
             RunReport report;
+            if (args.Command == "run" && scheduled)
+            {
+                // 1.37.0: a scheduled run just after a wake is retried quietly while settling (the run lock taken inside,
+                // so it's free while a try waits); the failure after the window is notified below, with Settle's note.
+                report = Settle.Run(() =>
+                {
+                    using (Locks.Exclusive(Watcher.RunLock(settings), 600, "triage run"))
+                        return RunWith(settings, graph, Door(args, graph, args.Flag("--dry-run") ? WriteMode.Refuse : args.Writes, settings),
+                            args.Flag("--dry-run"), log);
+                }, log, new SettleOptions { What = "triage run" });
+                if (report.New > 0 && settings.Notify == "new")
+                    host.Notify($"{report.New} email{(report.New > 1 ? "s" : "")} to review", ["mail-triage list"]);
+                return 0;
+            }
             using (Locks.Exclusive(Watcher.RunLock(settings), 600, "triage run"))
             {
                 var door = Door(args, graph, args.Flag("--dry-run") ? WriteMode.Refuse : args.Writes, settings);
@@ -506,9 +521,9 @@ public static class Cli
         }
         catch (SignInNeededException error)
         {
-            log($"sign-in needed: {error.Message}");
+            log($"sign-in needed: {error.Message}{Settle.Note(error)}");
             if (scheduled)
-                host.Notify("mail-triage needs a sign-in", [PyStr.Head(error.Message, 300)]);
+                host.Notify("mail-triage needs a sign-in", [PyStr.Head(error.Message, 300) + Settle.Note(error)]);
             return 1;
         }
         catch (LookupException error)
@@ -518,9 +533,9 @@ public static class Cli
         }
         catch (Exception error)
         {
-            log($"failed: {error.GetType().Name}: {error.Message}");
+            log($"failed: {FailureText.Line(error)}{Settle.Note(error)}");
             if (scheduled)
-                host.Notify("mail-triage failed", [PyStr.Head($"{error.GetType().Name}: {error.Message}", 300), $"Log: {settings.LogFile}"]);
+                host.Notify("mail-triage failed", [PyStr.Head(FailureText.Line(error), 300) + Settle.Note(error), $"Log: {settings.LogFile}"]);
             return 1;
         }
     }

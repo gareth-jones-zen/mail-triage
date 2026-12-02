@@ -21,9 +21,13 @@ public static class Watcher
     public static string WatchLock(Settings settings) => $"mail-triage-watch-{Locks.Key(settings.Path)}";
 
     /// <summary>Runs until the process ends. runOnce(settings, log) is one triage run (the CLI gives it Graph and the
-    /// write door); stop, for tests, ends the loop when it returns true.</summary>
+    /// write door); stop, for tests, ends the loop when it returns true.
+    /// <para>1.37.0: each run goes through the library's Settle: a sign-in, network or file-lock failure in the first
+    /// settle_minutes after the laptop wakes (or a logon) is logged as held and tried again inside the loop (after 15 s,
+    /// then every 30 s), and only a failure after the window counts or notifies, with "(also failing since ...)".
+    /// settle, for tests, gives Settle a fake clock and wake.</para></summary>
     public static int Watch(Settings settings, Func<Settings, Action<string>, RunReport> runOnce, Action<string, IReadOnlyList<string>> notify,
-        Func<bool>? stop = null, Action<TimeSpan>? sleep = null, Func<DateTime>? now = null)
+        Func<bool>? stop = null, Action<TimeSpan>? sleep = null, Func<DateTime>? now = null, SettleOptions? settle = null)
     {
         var clock = now ?? (() => DateTime.Now);
         var pause = sleep ?? Thread.Sleep;
@@ -54,10 +58,14 @@ public static class Watcher
                     first = false;
                     try
                     {
-                        settings = Settings.Load(settings.Path);
-                        RunReport report;
-                        using (Locks.Exclusive(RunLock(settings), 600, "triage run"))
-                            report = runOnce(settings, log);
+                        // The settings re-read and the run lock are inside, so a held try doesn't keep the lock while it waits.
+                        var report = Settle.Run(() =>
+                        {
+                            settings = Settings.Load(settings.Path);
+                            settings.ApplySettling();
+                            using (Locks.Exclusive(RunLock(settings), 600, "triage run"))
+                                return runOnce(settings, log);
+                        }, log, Options(settle, "triage run"));
                         if (report.New > 0 && settings.Notify == "new")
                             notify($"{report.New} email{(report.New > 1 ? "s" : "")} to review", ["mail-triage list"]);
                         if (report.Unconfirmed > 0)
@@ -68,17 +76,17 @@ public static class Watcher
                     }
                     catch (SignInNeededException error)
                     {
-                        log($"sign-in needed: {error.Message}");
+                        log($"sign-in needed: {error.Message}{Settle.Note(error)}");
                         if (failing != "sign-in")
-                            notify("mail-triage needs a sign-in", [PyStr.Head(error.Message, 300)]);
+                            notify("mail-triage needs a sign-in", [PyStr.Head(error.Message, 300) + Settle.Note(error)]);
                         failing = "sign-in";
                     }
                     catch (Exception error)
                     {
-                        log($"run failed: {error.GetType().Name}: {error.Message}");
+                        log($"run failed: {FailureText.Line(error)}{Settle.Note(error)}");
                         streak++;
                         if (streak == 3)
-                            notify("mail-triage couldn't run", [PyStr.Head($"{error.GetType().Name}: {error.Message}", 300), $"Log: {settings.LogFile}"]);
+                            notify("mail-triage couldn't run", [PyStr.Head(FailureText.Line(error), 300) + Settle.Note(error), $"Log: {settings.LogFile}"]);
                         failing = error.GetType().Name;
                     }
                 }
@@ -92,6 +100,15 @@ public static class Watcher
         }
         return 0;
     }
+
+    /// <summary>The Settle options for a run: the test's own (with What filled in if it left it out), or the machine's.</summary>
+    internal static SettleOptions Options(SettleOptions? given, string what) => given is null
+        ? new SettleOptions { What = what }
+        : new SettleOptions
+        {
+            Settling = given.Settling, Window = given.Window, FirstRetry = given.FirstRetry, RetryEvery = given.RetryEvery,
+            Classify = given.Classify, Delay = given.Delay, What = given.What ?? what,
+        };
 }
 
 /// <summary>The watcher at logon, through Task Scheduler (autostart.py). The task runs mail-triage-background.exe

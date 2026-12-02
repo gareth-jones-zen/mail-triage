@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using PyCompat;
+using WinBackground;
 
 namespace MailTriage;
 
@@ -35,12 +36,13 @@ public static class StateFiles
     /// <summary>The text Python wrote for this data.</summary>
     public static string Text(JsonNode? data) => PyJson.Dump(data, 2, false).Replace("\n", "\r\n");
 
-    /// <summary>triage._save: a temporary file beside it, then replaced in one step.</summary>
-    public static void Save(string path, JsonNode? data)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, Text(data), Utf8);
-        File.Move(temp, path, true);
-    }
+    /// <summary>What a state file is, for the message when it can't be replaced.</summary>
+    public const string What = "one of mail-triage's state files";
+
+    /// <summary>triage._save: a temporary file beside it, then replaced in one step (1.37.0: through the library's
+    /// AtomicFile, so a replace another program blocks for a moment is retried, and one that still fails names the
+    /// file; .NET's own "Access to the path is denied." named none on 2 Dec 2026).</summary>
+    /// <param name="sleep">The wait between tries; Thread.Sleep when null (tests pass their own).</param>
+    public static void Save(string path, JsonNode? data, Action<TimeSpan>? sleep = null) =>
+        AtomicFile.Write(path, Utf8.GetBytes(Text(data)), What, sleep);
 }

@@ -493,6 +493,14 @@ public sealed class Settings
     /// is where `--writes journal` records the writes it didn't send.</summary>
     public string? JournalFile { get; init; }
 
+    /// <summary>settle_minutes (1.37.0, top level, usually from the base): how long after the laptop wakes (or a logon)
+    /// a sign-in, network or file-lock failure is retried quietly before it's notified. 5 by default; 0 turns it off.</summary>
+    public int SettleMinutes { get; init; } = Settling.DefaultMinutes;
+
+    /// <summary>The settling window for this process (the library's Settling.Window, as Settling.Configure sets it),
+    /// from settle_minutes: once after reading the settings, and again on each watcher re-read.</summary>
+    public void ApplySettling() => Settling.Window = TimeSpan.FromMinutes(SettleMinutes);
+
     /// <summary>[notes] and [[note_rule]] (1.31.0): the note quoted in `deleted` for an email answered without asking, and
     /// the meetings whose notes are also raised in the queue. Never null: quoting is on unless switched off.</summary>
     public NotesSettings Notes { get; set; } = new();
@@ -579,6 +587,7 @@ public sealed class Settings
         "invite_rule", "movable_block", "one_to_ones", "one_to_one", "groups", "double_bookings", "double_booking_rule", "schedule", "leave",
         "calendar_months_ahead", "sent", "sent_file", "hold", "sent_invites_file", "unconfirmed_file", "catch_ups", "catch_up_skip", "catch_up",
         "notes", "note_rule", "notes_file", "kept_file", "journal_file", "sent_drafts_file", "send_draft",
+        "settle_minutes",
     ];
 
     /// <summary>~ and %VARIABLES% expanded, with the variables given (the base's [paths], then the environment).</summary>
@@ -747,9 +756,19 @@ public sealed class Settings
         if (notify is not ("new" or "errors"))
             throw new SettingsException($"notify in {full} should be \"new\" or \"errors\".");
         string PathOr(string key, string fallback) => Toml.Truthy(raw.Get(key)) ? ToPath(Toml.Str(raw.Get(key)), baseDir, env) : fallback;
+        int settleMinutes;
+        try
+        {
+            settleMinutes = Settling.MinutesFrom(raw, full);
+        }
+        catch (FormatException error)
+        {
+            throw new SettingsException(error.Message);
+        }
         var settings = new Settings
         {
             Path = full,
+            SettleMinutes = settleMinutes,
             LoginHint = raw.Get("login_hint") is { } hint ? Toml.Str(hint) : null,
             Tenant = raw.Get("tenant") is { } tenant ? Toml.Str(tenant) : "organizations",
             MsalCache = Toml.Truthy(raw.Get("msal_cache")) ? ToPath(Toml.Str(raw.Get("msal_cache")), baseDir, env) : null,
