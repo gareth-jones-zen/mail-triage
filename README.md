@@ -1012,7 +1012,8 @@ and say so (propose the new time to its organiser instead). A one-off is refused
   end"), the people, room and Teams, whether any occurrence has happened yet, and the next 12 dates with what's become
   of each: as planned, **moved** (to when), **changed** (an exception at its own time), or **CANCELLED** (in the pattern
   but gone from the calendar). Weekly and daily patterns are worked out here date by date; a monthly or yearly one is
-  described and its dates are Graph's (a cancelled one can't be told). `--json` for other programs.
+  described and its dates are Graph's (a cancelled one can't be told). `--json` for other programs, with the Teams
+  `join_url` and the meeting chat's `chat_id` (1.38.1; for a post in the old chat after a split, `teams-post post --chat`).
 - **`series-end --after DATE`** ends a series on its **last occurrence on or before DATE that's still in the calendar**
   (a cancelled date is passed over, so an end never lands on one); `--no-end` takes the end away. It's one PATCH of the
   recurrence's range, nothing else; attendees get an update. The preview says what goes ("Thu 04 Feb onwards (28 in

@@ -109,7 +109,8 @@ public static class SeriesCommands
         {
             ["address"] = InviteTriage.Address(a), ["name"] = a.Get("emailAddress").Str("name"), ["type"] = a.Str("type"),
         }).ToArray()),
-        ["rooms"] = J.Array(s.Rooms.Select(InviteTriage.Address)), ["online"] = s.Online, ["has_history"] = s.HasHistory(Clock.Now),
+        ["rooms"] = J.Array(s.Rooms.Select(InviteTriage.Address)), ["online"] = s.Online,
+        ["join_url"] = s.JoinUrl, ["chat_id"] = SeriesRead.ChatId(s.JoinUrl), ["has_history"] = s.HasHistory(Clock.Now),
         ["next"] = next is { } n ? PyTime.Strftime(n, "%Y-%m-%dT%H:%M:%S") : null,
         ["dates"] = new JsonArray(dates.Select(d => (JsonNode)new JsonObject
         {

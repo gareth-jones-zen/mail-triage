@@ -64,7 +64,7 @@ public sealed class SeriesTests : IDisposable
                 new JsonObject { ["emailAddress"] = new JsonObject { ["name"] = "Alex Smith", ["address"] = Make.Me }, ["type"] = "required" },
                 new JsonObject { ["emailAddress"] = new JsonObject { ["name"] = "Dan Clark", ["address"] = "dan@example.com" }, ["type"] = "required" }),
             ["isOnlineMeeting"] = true, ["onlineMeetingProvider"] = "teamsForBusiness",
-            ["onlineMeeting"] = new JsonObject { ["joinUrl"] = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc" },
+            ["onlineMeeting"] = new JsonObject { ["joinUrl"] = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d" },
             ["body"] = new JsonObject { ["contentType"] = "html", ["content"] = TeamsBody },
             ["showAs"] = "busy", ["sensitivity"] = "normal", ["isReminderOn"] = true, ["reminderMinutesBeforeStart"] = 15,
         };
@@ -291,6 +291,9 @@ public sealed class SeriesTests : IDisposable
         Assert.Equal(0, json);
         var parsed = JsonNode.Parse(jsonOut)!;
         Assert.True(parsed["has_history"]!.GetValue<bool>());
+        Assert.Equal("19:meeting_abc@thread.v2", parsed["chat_id"]!.GetValue<string>());   // for a post in the old chat
+        Assert.StartsWith("https://teams.microsoft.com/l/meetup-join/", parsed["join_url"]!.GetValue<string>());
+        Assert.Null(SeriesRead.ChatId("https://teams.microsoft.com/meet/123456?p=abc"));
         Assert.Equal("cancelled", parsed["dates"]!.AsArray().First(d => d!["date"]!.GetValue<string>() == "2026-12-24")!["state"]!.GetValue<string>());
     }
 

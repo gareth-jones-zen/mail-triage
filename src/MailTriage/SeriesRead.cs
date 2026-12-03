@@ -59,6 +59,19 @@ public static class SeriesRead
     public const string MasterFields = Calendar.Fields + ",recurrence,body,location,isOnlineMeeting,onlineMeeting,onlineMeetingProvider,"
                                        + "reminderMinutesBeforeStart,isReminderOn,sensitivity,originalStartTimeZone,allowNewTimeProposals";
 
+    /// <summary>The meeting chat's id from a Teams join link (1.38.1): the `19:meeting_...@thread.v2` after `meetup-join/`,
+    /// decoded, for a post in the old chat (teams-post `post --chat`); null when the link has none.</summary>
+    public static string? ChatId(string? joinUrl)
+    {
+        if (joinUrl is null)
+            return null;
+        var m = Regex.Match(joinUrl, @"/meetup-join/([^/?]+)", RegexOptions.CultureInvariant);
+        if (!m.Success)
+            return null;
+        var id = Uri.UnescapeDataString(m.Groups[1].Value);
+        return id.StartsWith("19:", StringComparison.Ordinal) && id.EndsWith("@thread.v2", StringComparison.Ordinal) ? id : null;
+    }
+
     private static Dictionary<string, string> Prefer(Calendar calendar) => new() { ["Prefer"] = $"outlook.timezone=\"{calendar.Timezone}\"" };
 
     /// <summary>The series an id belongs to: the id itself when it's a series master, its master when it's an occurrence or
