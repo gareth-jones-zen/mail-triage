@@ -142,6 +142,10 @@ public sealed class Invites
     public (string Start, string End) WorkingHours { get; set; } = ("08:00", "18:00");
     public (string Start, string End) TravelHours { get; set; } = ("06:00", "21:00");
     public List<string> RequestsFolders { get; set; } = [];
+
+    /// <summary>delete_past (1.41.0): in the requests_folders, an unanswered invitation email whose meeting has ended is
+    /// deleted as "past: nothing to answer" (only the email; the meeting is left as it is). True unless set.</summary>
+    public bool DeletePast { get; set; } = true;
     public bool AcceptShortened { get; set; }
     public List<string> ProposalsFolders { get; set; } = [];
     public bool AcceptProposals { get; set; }
@@ -1029,6 +1033,12 @@ public sealed class Settings
                 WorkingHours = Span("working_hours", ("08:00", "18:00")),
                 TravelHours = Span("travel_hours", ("06:00", "21:00")),
                 RequestsFolders = Toml.Strings(section.Get("requests_folders")),
+                DeletePast = section.Get("delete_past") switch
+                {
+                    null => true,
+                    bool b => b,
+                    var v => throw new SettingsException($"delete_past in [invites] in {full} should be true or false (it's {Toml.Repr(v)})."),
+                },
                 AcceptShortened = Toml.Truthy(section.Get("accept_shortened") ?? false),
                 ProposalsFolders = Toml.Strings(section.Get("proposals_folders")),
                 AcceptProposals = Toml.Truthy(section.Get("accept_proposals") ?? false),
@@ -1606,7 +1616,7 @@ public sealed class Settings
                 ["protected"] = Strs(i.Protected), ["leave_note"] = i.LeaveNote, ["bank_holiday_note"] = i.BankHolidayNote,
                 ["bank_holiday_categories"] = i.BankHolidayCategories is null ? null : Strs(i.BankHolidayCategories), ["date_format"] = i.DateFormat,
                 ["working_hours"] = Strs([i.WorkingHours.Start, i.WorkingHours.End]), ["travel_hours"] = Strs([i.TravelHours.Start, i.TravelHours.End]),
-                ["requests_folders"] = Strs(i.RequestsFolders), ["accept_shortened"] = i.AcceptShortened,
+                ["requests_folders"] = Strs(i.RequestsFolders), ["delete_past"] = i.DeletePast, ["accept_shortened"] = i.AcceptShortened,
                 ["proposals_folders"] = Strs(i.ProposalsFolders), ["accept_proposals"] = i.AcceptProposals, ["leave_pattern"] = i.LeavePattern,
                 ["rules"] = new JsonArray(i.Rules.Select(r => (JsonNode)new JsonObject
                 {

@@ -320,7 +320,23 @@ mail-triage leave --decline                            # what declining them wou
 - **`accept_proposals = true`, with `proposals_folders = ["Inbox"]`: a new time someone proposes for your meeting is accepted if you're free.** When someone declines (or tentatively accepts) one of your meetings and proposes another time, that occurrence moves to it (they get the update) and the proposal is deleted, but only when it's your meeting, they're the only other person in it, the new time is in the future and within `working_hours`, and nothing that holds time (busy, out of office, tentative) is there. Anything else is queued, once, saying why (a clash, others who would move too, outside hours), with the move it would make. Without `accept_proposals`, every proposal is queued with that advice. Each one moved is listed by `deleted`, under "Accepted: new time proposed, and free".
 - **A decline is for the instance, never the series**, unless you add `--series`: declining a series removes every future occurrence. Declining a queued series declines the occurrences the recommendation names (leave or a fixed clash), or else the first one. A series is accepted as a whole; if its recommendation also declines some occurrences, it stays queued until you decline them.
 - **No response is sent where the organiser didn't ask for one** (Graph refuses an answer that sends one).
-- **Answered invitation emails are tidied up.** Outlook deletes an invitation email when you respond in Outlook, but a response through Graph leaves it behind. With `requests_folders = ["Invites"]` in `[invites]`, each run deletes the invitation emails there whose meeting is answered, cancelled or gone (declining removes it), however you answered; unanswered ones stay.
+- **Answered invitation emails are tidied up.** Outlook deletes an invitation email when you respond in Outlook, but a response through Graph leaves it behind. With `requests_folders = ["Invites"]` in `[invites]`, each run deletes the invitation emails there whose meeting is answered, cancelled or gone (declining removes it), however you answered; unanswered ones stay, unless the meeting has ended (below).
+- **An unanswered invitation whose meeting has ended is tidied up too (1.41.0; `delete_past`, on by default).** Invite
+  triage only looks ahead, so an invitation (or update) to a meeting that's entirely in the past was never answered,
+  raised or deleted: it stayed in the folder for ever. Now the run deletes its email as "past: nothing to answer". It's
+  never answered, declined or taken off the calendar: only the email goes to Deleted Items (`restore` brings it back),
+  and `deleted` lists it under "Past invitations (nothing to answer)", saying when it ended. **Ended** means a one-off,
+  occurrence or exception whose end is before now (times read in UTC), or a series whose recurrence range ended before
+  today, or (a range with an end) none of whose instances, not cancelled, ends after now (one read of its instances).
+  **Any date still to come leaves it**, as does a series with no end, a time that can't be read, or an instances read
+  that fails. A meeting that can't be found is "gone", as before. `delete_past = false` in `[invites]` turns it off
+  (true or false; anything else is a settings error). (3 Dec 2026: an organiser's change to an old series sent
+  updates to three of its past weeks and its ended master; Exchange put them under a second, unanswered copy of the
+  series, so four invitation emails sat in the folder with nothing to answer.)
+- **A queued invite that drops off the queue says why** in the log (1.41.0): "dropped from the queue [invite]
+  <subject>: its meeting has ended or no longer exists: nothing to answer", "...: answered elsewhere (in Outlook)",
+  "...: its meeting is cancelled" or "...: its meeting has started: nothing left to answer". An invite stays queued
+  only while it has an unanswered date to come.
 - **So are cancellation notices, and the cancelled meeting with them.** When someone cancels a meeting, Outlook leaves it on your calendar marked "Canceled:" until you remove it. In the `requests_folders`, each run takes a cancelled meeting that's still there off your calendar (as "Remove from calendar" does, which notifies nobody), then deletes the notice; if the meeting has already gone, just the notice. It never removes a meeting you organise, or one that isn't marked cancelled. `deleted` lists them under "Cancelled meetings". (Graph types a cancellation as an `eventMessage`, not an invitation, so before 1.2.0 they were never touched.)
 - **`[[invite_rule]]` with `action = "skip"`** drops invites that need no response at all, such as a colleague's leave sent as an invite. Every condition given must hold.
 - **Blocked-out time is assumed movable**, within `working_hours`, to the nearest free slot on the same day or the next week. Limit it with a `[[movable_block]]`: `within = "day"` keeps it on its day; `before = '<subject>'` keeps it before the next meeting of that name. Name blocks that never move in `fixed_blocks`. A meeting you organise counts as movable too (moving it sends attendees an update), so put any you never move, such as your own manager's 1:1 if you send it, in `protected`.
@@ -394,6 +410,8 @@ protected = ['^1:1 with my manager$']
 # leave_note = "On annual leave"; date_format = "%d/%m"
 # leave_pattern = '^(\w+ )?(holidays?|annual leave|leave|bank holiday)\b'
 # bank_holiday_note = "Bank holiday"; bank_holiday_categories = ["Bank holiday"]   # default: [one_to_ones]', else ["Holiday"]
+# requests_folders = ["Invites"]   # tidy invitation emails there once answered, cancelled, gone or (delete_past) ended
+# delete_past = true               # 1.41.0: an unanswered invitation whose meeting has ended is deleted (only the email)
 
 [[movable_block]]
 subject = '^Weekly report'
@@ -553,8 +571,8 @@ Items. Now **`mail-triage deleted` shows the note under each such email**:
 ```
 
 - **Which emails:** every meeting email deleted without asking: a new time proposed and accepted, invitation emails
-  tidied once their meeting is answered (by `auto_accept`, `accept_shortened`, a days-off decline, or by you),
-  cancellation notices (and the cancelled meeting removed), and meeting replies a `[[rule]]` deletes (such as "Accepted:
+  tidied once their meeting is answered (by `auto_accept`, `accept_shortened`, a days-off decline, or by you) or has
+  ended unanswered (1.41.0), cancellation notices (and the cancelled meeting removed), and meeting replies a `[[rule]]` deletes (such as "Accepted:
   ..." with a comment). Older records have no note.
 - **What counts as the note:** for a reply (a new time proposed, an acceptance or decline with a comment), **only what
   its sender wrote themselves**. Taken out first:

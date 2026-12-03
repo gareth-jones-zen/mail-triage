@@ -63,6 +63,7 @@ public static class Triage
                 "tentativelyAccepted" => "you've accepted it tentatively.",
                 "declined" => "you've declined it.",
                 "cancelled" => "the meeting is cancelled.",
+                Proposals.PastAnswer => "the meeting has ended: there's nothing to answer.",
                 _ => "the meeting has gone from your calendar.",
             };
         return new NoteTaker.Email(m, folder, NoteTaker.Kind.Organiser, did, meeting, organiser, Body: m.Get("body"),
@@ -104,6 +105,9 @@ public static class Triage
         }
         StateFiles.Save(settings.QueueFile, new JsonObject { ["checked"] = PyTime.Iso(Clock.Now, "seconds"), ["review"] = review });
     }
+
+    /// <summary>The heading in `deleted` for invitation emails whose meeting had ended, unanswered (1.41.0).</summary>
+    public const string PastRule = "Past invitations (nothing to answer)";
 
     private static string NowMicro() => PyTime.Iso(Clock.Now, "microseconds");
 
@@ -336,6 +340,7 @@ public static class Triage
         }
 
         var invitesNew = 0;
+        List<JsonObject>? inviteWindow = null;   // the calendar invite triage read, to say why a queued invite drops off (1.41.0)
         if (settings.Invites is { } invites)
         {
             var cal = calendar ?? throw new InvalidOperationException("[invites] needs a calendar.");
@@ -343,6 +348,7 @@ public static class Triage
             var accepted = StateFiles.LoadObject(settings.AcceptedFile, () => []);
             var acted = new List<JsonObject>();
             var calendarEvents = new List<JsonObject>();
+            inviteWindow = calendarEvents;
             var (inviteItems, pendingKeys, _) = InviteTriage.Triage(settings, cal, raised, log, accepted: accepted, acted: acted, dryRun: dryRun,
                 eventsOut: calendarEvents);
             if (!dryRun)
@@ -435,12 +441,13 @@ public static class Triage
             foreach (var name in invites.RequestsFolders)
             {
                 // Oldest first (1.31.0), so each meeting's description is compared with the version before it.
-                foreach (var m in Proposals.AnsweredRequests(mailbox.Graph, mailbox.FolderId(name))
+                foreach (var m in Proposals.AnsweredRequests(mailbox.Graph, mailbox.FolderId(name), invites.DeletePast)
                              .OrderBy(m => m.Str("receivedDateTime") ?? "", StringComparer.Ordinal))
                 {
                     if (raised.ContainsKey(Restores.Marker + Key(m)))
                         continue;   // 1.32.0: restored by hand from Deleted Items, so left where it is
                     var cancellation = m.Has("remove") || Py.Str(m.Get("answer")).StartsWith("cancelled,", StringComparison.Ordinal);
+                    var past = m.Str("answer") == Proposals.PastAnswer;   // 1.41.0: its meeting has ended, unanswered
                     var said = notes?.Take(RequestNote(m, name, cancellation));   // before the email moves (a moved email has a new id)
                     if (!dryRun)
                     {
@@ -451,16 +458,19 @@ public static class Triage
                         var entry = new JsonObject
                         {
                             ["when"] = NowMicro(), ["folder"] = name, ["received"] = m.Get("receivedDateTime").Copy(), ["from"] = Sender(m),
-                            ["subject"] = m.GetCopy("subject", ""), ["rule"] = cancellation ? "Cancelled meetings" : "Answered invitations",
+                            ["subject"] = m.GetCopy("subject", ""),
+                            ["rule"] = cancellation ? "Cancelled meetings" : past ? PastRule : "Answered invitations",
                             ["key"] = Key(m),
                         };
                         if (m.Has("remove"))
                             entry["did"] = "removed from the calendar";
+                        if (past)
+                            entry["did"] = $"{m.Str("ended")}: only the email deleted, the meeting left as it is";
                         notes?.Annotate(entry, said);
                         Record(entry, "delete");
                     }
-                    log($"{(dryRun ? "would delete" : "deleted")}  [{(cancellation ? "cancellation" : "answered invitation")}: "
-                        + $"{Py.Str(m.Get("answer"))}] {Py.Str(m.Get("subject"))}");
+                    log($"{(dryRun ? "would delete" : "deleted")}  [{(cancellation ? "cancellation" : past ? "past invitation" : "answered invitation")}: "
+                        + $"{(past ? $"nothing to answer, {m.Str("ended")}" : Py.Str(m.Get("answer")))}] {Py.Str(m.Get("subject"))}");
                     deleted++;
                 }
             }
@@ -475,6 +485,10 @@ public static class Triage
         var newKeys = added.Select(i => Py.Str(i.Get("key"))).ToHashSet(StringComparer.Ordinal);
         var carried = previous.Where(i => i.Get("key") is { } k && (seen.Contains(Py.Str(k)) || i.Str("type") == Notes.Type)
                                           && !newKeys.Contains(Py.Str(k)) && !resolved.Contains(Py.Str(k))).ToList();
+        if (inviteWindow is not null)
+            foreach (var dropped in previous.Where(i => i.Str("type") == "invite" && i.Get("key") is { } k && !seen.Contains(Py.Str(k))
+                                                        && !newKeys.Contains(Py.Str(k)) && !resolved.Contains(Py.Str(k))))
+                log($"{(dryRun ? "would drop" : "dropped")} from the queue  [invite] {dropped.StrOr("subject")}: {DroppedInvite(dropped, inviteWindow)}");
         if (!dryRun)
         {
             StateFiles.Save(settings.StateFile, raised);
@@ -497,6 +511,28 @@ public static class Triage
             + (invitesNew > 0 ? $" ({invitesNew} invites)" : "") + $", {carried.Count} still waiting from earlier runs, {report.Kept} seen before and kept"
             + (unconfirmed > 0 ? $"; {unconfirmed} calendar change(s) may or may not have gone (see `mail-triage deleted`)" : ""));
         return report;
+    }
+
+    /// <summary>Why a queued invite is no longer pending (1.41.0): its meeting still has a date to come that isn't
+    /// cancelled (so it was answered elsewhere, in Outlook), is cancelled, or has nothing left in the window: it has
+    /// ended or no longer exists, so there's nothing to answer. Read from the calendar the run already has.</summary>
+    internal static string DroppedInvite(JsonObject item, List<JsonObject> window)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in new[] { item.Str("id"), item.Str("series"), item.Str("occurrence") })
+            if (id is { Length: > 0 })
+                ids.Add(id);
+        if (item.Get("occurrences") is JsonArray occurrences)
+            foreach (var o in occurrences)
+                if (o is JsonValue v && v.TryGetValue<string>(out var s))
+                    ids.Add(s);
+        var now = Clock.Now;
+        var toCome = window.Where(e => (ids.Contains(e.StrOr("id")) || ids.Contains(e.StrOr("seriesMasterId"))) && InviteTriage.Times(e).End > now).ToList();
+        if (toCome.Count == 0)
+            return "its meeting has ended or no longer exists: nothing to answer";
+        if (toCome.All(e => e.Truthy("isCancelled")))
+            return "its meeting is cancelled";
+        return toCome.All(e => InviteTriage.Times(e).Start <= now) ? "its meeting has started: nothing left to answer" : "answered elsewhere (in Outlook)";
     }
 
     /// <summary>A queued email raised by a `check` rule, checked again (1.9.0): the check ran once, when the email

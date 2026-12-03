@@ -187,8 +187,13 @@ public static class Proposals
     /// Cancellation notices too (1.2.0): Graph types them eventMessage with meetingMessageType "meetingCancelled", not
     /// eventMessageRequest, so until then they sat in the folder for good. Each is found once its meeting is gone or
     /// cancelled; a cancelled meeting still on your calendar (Outlook's "Canceled:" entry, left until you remove it)
-    /// carries its id as "remove", for the caller to take off the calendar before deleting the email.</summary>
-    public static List<JsonObject> AnsweredRequests(IGraph graph, string folderId)
+    /// carries its id as "remove", for the caller to take off the calendar before deleting the email.
+    /// <para>With deletePast (1.41.0, [invites] delete_past), an unanswered one whose meeting has ended too: invite triage
+    /// only looks ahead, so it would otherwise never be answered, raised or tidied (3 Dec 2026: an organiser's change to an
+    /// old series sent updates to three of its past weeks and its ended master, which stayed in the folder). Its answer
+    /// is <see cref="PastAnswer"/> and "ended" says when (see <see cref="Ended"/>). A meeting with any date still to come,
+    /// or whose end can't be told, is left.</para></summary>
+    public static List<JsonObject> AnsweredRequests(IGraph graph, string folderId, bool deletePast = false)
     {
         var output = new List<JsonObject>();
         const string query = "$top=50&$select=id,internetMessageId,subject,from,receivedDateTime";   // the key: 1.32.0
@@ -202,7 +207,8 @@ public static class Proposals
             }
             if (m.Str("@odata.type") != "#microsoft.graph.eventMessageRequest")
                 continue;
-            var full = WithEvent(graph, m.Req("id"), "?$select=id&$expand=microsoft.graph.eventMessage/event($select=id,responseStatus,isCancelled," + NoteFields + ")");
+            var full = WithEvent(graph, m.Req("id"), "?$select=id&$expand=microsoft.graph.eventMessage/event($select=id,responseStatus,isCancelled,"
+                                                     + "type,start,end,recurrence," + NoteFields + ")", Utc);
             if (full is null)
                 continue;   // the email itself has gone (answered or deleted in Outlook since it was listed)
             var e = full.Get("event") as JsonObject ?? [];
@@ -213,8 +219,99 @@ public static class Proposals
                 m["event"] = e.DeepClone();   // for its note (1.31.0)
                 output.Add(m);
             }
+            else if (deletePast && Ended(graph, e) is { } ended)
+            {
+                m["answer"] = PastAnswer;
+                m["ended"] = ended;
+                m["event"] = e.DeepClone();
+                output.Add(m);
+            }
         }
         return output;
+    }
+
+    /// <summary>The answer given to an invitation whose meeting has ended (1.41.0).</summary>
+    public const string PastAnswer = "past: nothing to answer";
+
+    /// <summary>Times read in UTC, so an event's end compares with now whatever the calendar's zone.</summary>
+    private static readonly Dictionary<string, string> Utc = new() { ["Prefer"] = "outlook.timezone=\"UTC\"" };
+
+    /// <summary>When an invitation's meeting ended, in words ("ended Wed 11 Nov 2026", "series ended Thu 05 Nov 2026"),
+    /// or null if any of it is still to come or that can't be told (1.41.0). A one-off, occurrence or exception: its end
+    /// is before now. A series master: its range ended before today, or (a range with an end) no instance of it, not
+    /// cancelled, ends after now. A series with no end always has dates to come. A read that fails leaves it (null): an
+    /// error never deletes anything.</summary>
+    internal static string? Ended(IGraph graph, JsonObject e)
+    {
+        var now = Clock.Provider.GetUtcNow().UtcDateTime;
+        if (e.Str("type") != "seriesMaster")
+            return UtcTime(e.Get("end")) is { } end && end < now
+                ? "ended " + PyTime.Strftime(TimeZoneInfo.ConvertTimeFromUtc(end, Clock.Provider.LocalTimeZone), "%a %d %b %Y")
+                : null;
+        var range = e.Get("recurrence").Get("range");
+        if (range is not JsonObject)
+            return null;
+        DateTime until;
+        switch (range.Str("type"))
+        {
+            case "endDate" when range.Str("endDate") is { Length: >= 10 } text && DateOnly.TryParse(text[..10], out var last):
+                if (last < DateOnly.FromDateTime(Clock.Now))
+                    return $"series ended {PyTime.Strftime(last, "%a %d %b %Y")}";
+                until = last.AddDays(2).ToDateTime(TimeOnly.MinValue);
+                break;
+            case "numbered" when range.Get("numberOfOccurrences") is { } count && UtcTime(e.Get("start")) is { } first
+                                 && StepDays(e.Get("recurrence").Get("pattern")) is { } step:
+                // Generous: N steps of the pattern after the first is past the last occurrence however the days fall.
+                var interval = e.Get("recurrence").Get("pattern").Get("interval") is { } iv ? Math.Max(1, Py.Int(iv)) : 1;
+                until = first.AddDays(Math.Min(Math.Max(1, Py.Int(count)) * step * interval, 36600) + 2);
+                break;
+            default:
+                return null;   // no end (or a range this doesn't know): it has dates to come
+        }
+        if (until <= now)
+            until = now.AddDays(1);
+        try
+        {
+            var query = Url.Encode([("startDateTime", PyTime.Iso(now, "seconds") + "Z"), ("endDateTime", PyTime.Iso(until, "seconds") + "Z"),
+                ("$select", "id,start,end,isCancelled"), ("$top", "100")]);
+            var toCome = graph.Pages($"/me/events/{e.Req("id")}/instances?{query}", Calendar.Scopes, Utc)
+                .Any(i => !i.Truthy("isCancelled") && (UtcTime(i.Get("end")) is not { } end || end > now));
+            return toCome ? null : "every date of the series is past";
+        }
+        catch (M365Graph.GraphRequestException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The longest a step of a recurrence pattern can be, in days; null for a pattern this doesn't know.</summary>
+    private static long? StepDays(JsonNode? pattern) => pattern.Str("type") switch
+    {
+        "daily" => 1,
+        "weekly" => 7,
+        "absoluteMonthly" or "relativeMonthly" => 31,
+        "absoluteYearly" or "relativeYearly" => 366,
+        _ => null,
+    };
+
+    /// <summary>A Graph dateTimeTimeZone in UTC: as given when it says UTC (as asked for), else converted from a zone
+    /// Windows knows; null when it can't be read.</summary>
+    internal static DateTime? UtcTime(JsonNode? value)
+    {
+        if (value.Str("dateTime") is not { Length: >= 19 } text || !DateTime.TryParse(text[..19], System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var t))
+            return null;
+        var tz = value.Str("timeZone") ?? "UTC";
+        if (tz.ToUpperInvariant() is "UTC" or "Z" or "ETC/UTC" or "COORDINATED UNIVERSAL TIME")
+            return DateTime.SpecifyKind(t, DateTimeKind.Utc);
+        try
+        {
+            return TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(t, DateTimeKind.Unspecified), TimeZoneInfo.FindSystemTimeZoneById(tz));
+        }
+        catch (Exception error) when (error is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     /// <summary>A cancellation notice whose meeting is gone, or cancelled and still on your calendar (then "remove" is
@@ -260,11 +357,11 @@ public static class Proposals
     /// expanded read with 404 for the whole email, not an email without its event: seven cancellation notices did
     /// this on 17 Nov 2026, and the run stopped at the first. So a 404 is read again without the expansion; the email
     /// then comes back with no event, which the callers treat as a meeting that's gone (1.6.1).</para></summary>
-    private static JsonObject? WithEvent(IGraph graph, string id, string expandQuery)
+    private static JsonObject? WithEvent(IGraph graph, string id, string expandQuery, IReadOnlyDictionary<string, string>? headers = null)
     {
         try
         {
-            return graph.Request($"/me/messages/{id}{expandQuery}", scopes: MailAndCalendar);
+            return graph.Request($"/me/messages/{id}{expandQuery}", scopes: MailAndCalendar, headers: headers);
         }
         catch (M365Graph.GraphRequestException error) when ((int)error.Status == 404)
         {
