@@ -65,6 +65,17 @@ public static class UnconfirmedWrites
         log($"unconfirmed: recorded {Describe(entry)}, may have gone, not resent: {lost}");
     }
 
+    /// <summary>A record kept as it is (1.38.0: a series-change's steps): written whole, replacing any earlier one; not
+    /// logged as lost.</summary>
+    public static void Put(Settings settings, string key, JsonObject entry)
+    {
+        var copy = (JsonObject)entry.DeepClone();
+        copy["when"] ??= PyTime.Iso(Clock.Now, "seconds");
+        var state = Load(settings);
+        state[key] = copy;
+        Save(settings, state);
+    }
+
     public static void Clear(Settings settings, string key, string why, Action<string> log)
     {
         var state = Load(settings);

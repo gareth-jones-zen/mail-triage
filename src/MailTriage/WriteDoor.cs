@@ -55,6 +55,15 @@ public interface ICalendarWriter
     /// addresses the owner approved) and any resource that isn't in `rooms`. Sent once, never resent (IGraph.RequestOnce).
     /// Returns the created event (Live), or null when the write was only journalled.</summary>
     JsonObject? Invite(JsonObject body, IReadOnlyCollection<string> people, IReadOnlyCollection<string> rooms);
+
+    /// <summary>Create a new series (1.38.0: `series-change`'s first step): with people, checked as an invitation is
+    /// (only the people approved, rooms from `rooms`); without, as a hold is (rooms only). It must carry a recurrence.
+    /// Sent once, never resent (IGraph.RequestOnce). Returns the created event (Live), or null when journalled.</summary>
+    JsonObject? CreateSeries(JsonObject body, IReadOnlyCollection<string> people, IReadOnlyCollection<string> rooms);
+
+    /// <summary>Change one of your series (1.38.0): the recurrence alone (`series-end`, a split's second step), or start, end
+    /// and recurrence together (`series-change --whole`). Nothing else is sent. Sent once, never resent.</summary>
+    void PatchSeries(string eventId, JsonObject patch);
 }
 
 /// <summary>How a run may write: Live sends; Journal records what it would send and sends nothing; Refuse throws.
@@ -223,5 +232,26 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
     {
         SendInvites.CheckAttendees(body, people, rooms);
         return sendOnce(new WriteCall("POST", "/me/events", body), CalendarScopes, null);
+    }
+
+    public JsonObject? CreateSeries(JsonObject body, IReadOnlyCollection<string> people, IReadOnlyCollection<string> rooms)
+    {
+        if (body["recurrence"] is not JsonObject)
+            throw new InvalidOperationException("Refusing to create a series with no recurrence.");
+        if (people.Count == 0)
+            Holds.CheckOnlyRooms(body, rooms);
+        else
+            SendInvites.CheckAttendees(body, people, rooms);
+        return sendOnce(new WriteCall("POST", "/me/events", body), CalendarScopes, null);
+    }
+
+    public void PatchSeries(string eventId, JsonObject patch)
+    {
+        foreach (var (key, _) in patch)
+            if (key is not ("recurrence" or "start" or "end"))
+                throw new InvalidOperationException($"Refusing to change {key} on a series: only its times and recurrence are changed here.");
+        if (patch["recurrence"] is not JsonObject)
+            throw new InvalidOperationException("Refusing a series change without its recurrence.");
+        sendOnce(new WriteCall("PATCH", $"/me/events/{eventId}", patch), CalendarScopes, null);
     }
 }

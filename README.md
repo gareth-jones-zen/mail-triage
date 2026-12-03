@@ -896,12 +896,16 @@ rooms = [
   nothing is retried; pick another room in Outlook, or delete the hold and hold again with another `--room`), or hasn't
   answered yet (check the hold in Outlook). The room and its answer are in the log and in `deleted` under "Holds".
 - Without `[hold] rooms`, a hold books no room.
+- **`--repeat weekly|fortnightly|"every N weeks"` [`--until DATE` | `--count N`]** (1.38.0) makes the hold a series on
+  the start's weekday (no end unless one is given), still with no people on it; a repeating hold starts and ends on
+  the same day.
 
 ## Sending an invite: `send-invite` (1.24.0)
 
 ```
 mail-triage send-invite START END SUBJECT --to ADDR[,ADDR...] [--optional ADDR,...] [--body TEXT | --body-file FILE]
-                        [--room ROOM | --location TEXT] [--no-online] [--replace-hold EVENT_ID] [--yes]
+                        [--room ROOM | --location TEXT] [--no-online] [--replace-hold EVENT_ID]
+                        [--repeat weekly|fortnightly|"every N weeks" [--until DATE | --count N] [--check N]] [--yes]
 ```
 
 Sends a meeting invitation from your own calendar to the people named, **once you've approved its exact wording**. It
@@ -977,6 +981,94 @@ refused with nothing sent. If the send fails, or Microsoft returns no id, the ho
   since the hold still has it when the invitation is created. The hold is deleted after the send, which frees the
   room; if the room declined, the result says so: open the invitation in Outlook and add the room again (it isn't
   resent from here). A hold with a different room has that room freed when the hold is deleted.
+
+### A recurring invitation: `--repeat` (1.38.0)
+
+`--repeat weekly|fortnightly|"every N weeks"` with `--until DATE` or `--count N` (neither: no end) sends the invitation
+as **one series**, on the start's weekday from the start's date. The preview adds `Repeats` (the pattern and range) and
+`First 4` (its first dates), then checks the first `--check N` dates (default 8) against your calendar, your leave and
+bank holidays (`[leave]`) and each internal person's free/busy and leave, as `series-change` does: clashes warn, they
+never refuse. The never-sent-twice key includes the pattern, so a weekly and a fortnightly invitation at the same time
+aren't the same send. `--until` or `--count` without `--repeat`, both together, a count under 2, or an end before the
+start are refused.
+
+## Changing a recurring series: `series`, `series-end`, `series-change` (1.38.0)
+
+```
+mail-triage series --find TEXT [--days N]          your recurring series whose subject contains TEXT
+mail-triage series <event id> [--json]             one series in full
+mail-triage series-end <event id> --after DATE | --no-end [--again] [--yes]
+mail-triage series-change <event id> [--from DATE] [--day DAY[,DAY]] [--start HH:MM] [--end HH:MM | --minutes N]
+    [--every N | --weekly | --fortnightly] [--until DATE | --count N] [--end-old-after DATE]
+    [--note TEXT | --note-file FILE] [--body-file FILE] [--room ROOM | --no-room] [--check N] [--recancel]
+    [--whole] [--again] [--yes]
+```
+
+`move` changes one occurrence; these change **a series**. Any id of it works: the series itself, an occurrence or an
+exception (`series --find` lists the ids). **A series you don't organise is never written**: both write commands refuse
+and say so (propose the new time to its organiser instead). A one-off is refused too (`move` it).
+
+- **`series`** reads only: the pattern in words ("every 2 weeks, Thursday 12:00-12:50, from Thu 15 Oct 2026, no
+  end"), the people, room and Teams, whether any occurrence has happened yet, and the next 12 dates with what's become
+  of each: as planned, **moved** (to when), **changed** (an exception at its own time), or **CANCELLED** (in the pattern
+  but gone from the calendar). Weekly and daily patterns are worked out here date by date; a monthly or yearly one is
+  described and its dates are Graph's (a cancelled one can't be told). `--json` for other programs.
+- **`series-end --after DATE`** ends a series on its **last occurrence on or before DATE that's still in the calendar**
+  (a cancelled date is passed over, so an end never lands on one); `--no-end` takes the end away. It's one PATCH of the
+  recurrence's range, nothing else; attendees get an update. The preview says what goes ("Thu 04 Feb onwards (28 in
+  the next year)", with any moved or cancelled dates among them) or, for a later end, what comes back. **An end that
+  would take away an occurrence that has already happened is refused.** The undo (in the journal) is the same command
+  with the old end, or `--no-end`.
+
+### `series-change`: a split, as two recorded writes
+
+Graph has no "this and all following": changing a series' pattern or times rewrites every occurrence, past ones too, in
+everyone's calendar. So **a change from a date is a split**, as Outlook's own is: **1) a new series from `--from`, then
+2) the old one ended before it.** Anything not given stays as it is (day, start, length, interval, end); `--from`
+defaults to the first date of the new pattern on or after the next occurrence; `--end-old-after DATE` keeps the old
+series to an earlier date than the day before `--from` (the old series ends on its last occurrence still in the
+calendar on or before it). Only a weekly pattern is changed here.
+
+- **The new series copies** the subject (unchanged, as transcripts, filing and preps key on it), the people (required
+  and optional), the rooms (only from `[hold] rooms`; `--room` or `--no-room` to change them), location, categories,
+  reminder, show-as, sensitivity, responses and new-time proposals, and the description **with its Teams join block
+  taken out**; if the block isn't recognised it refuses and asks for `--body-file FILE` (the whole new description, plain
+  text), so an old link never travels. **A Teams series gets a new Teams meeting** (a new join link and meeting chat;
+  meeting options start at the defaults). `--note TEXT` (or `--note-file`) goes at the top of the new invitation.
+- **The preview** (always first; nothing is written without `--yes`) shows Now and Becomes, the two writes and who
+  gets what, what's **kept** and what's **lost** (moved and cancelled dates after the cut; a cancelled one is
+  cancelled again on the new series only with `--recancel`), Teams, the room and the note, then checks the next
+  `--check N` dates (default 8, at least three months) against your calendar, your leave and bank holidays and each
+  internal person's free/busy and leave, leaving the series itself out, and for a pattern of two weeks or more the
+  **other phase** ("Instead from Fri 08 Jan: 8 of 8 clash ..."). Clashes warn; they never refuse.
+- **Refused before anything is written:** not yours, a one-off, not weekly, a `--from` that isn't on the new pattern or
+  is in the past, no change, a room not in `[hold] rooms`, a person on it whose account is disabled or whom the
+  directory can't find (they may have left: take them off first), a series that already ends before `--from`.
+- **`--whole` changes all of it in place** (one update; the same Teams meeting), **only when nothing has happened yet**;
+  with history it's refused (a split keeps the past as it was). A time or pattern change resets every exception: a
+  moved date goes back to the pattern and **a cancelled one comes back** (checked in Exchange, 3 Dec 2026); the preview
+  lists them as "Reset".
+
+### Never resent blind
+
+**The new series is created first, then the old one ended**: a failure part-way leaves an overlap you can see, never a
+silent gap. Each change has one record in `unconfirmed_file` (`series-change:<old id>`), with each step's state, and the
+new series carries a **`transactionId`** made from the change (the same change always has the same one), which Exchange
+uses to recognise a repeated create (checked 3 Dec 2026: the same create sent twice gave one series).
+
+| What happened | What the next `series-change` of that series does |
+|---|---|
+| Step 1 refused (4xx) | Nothing was sent; the record is dropped: fix it and run again |
+| **Step 1's answer lost** | Looks for the new series (its first occurrence, subject and `transactionId`). Found: step 1 is done, `--yes` makes step 2 only. Not found: "MAY HAVE GONE: check Outlook"; `--yes` sends nothing; `--again --yes` sends it once more, with the same `transactionId` |
+| Step 1 done, step 2 refused | Says both series are in the calendar from `--from`; the same command sends step 2 only |
+| **Step 2's answer lost** | Reads the old series: ending as planned means done (cleared); otherwise only `--again --yes` sends it again |
+| Both done | The record is cleared; the same command again is refused (the old series already ends before `--from`) |
+
+`series-end` has the same rule (`series-end:<id>`: a lost answer is checked against the series' range next time, and
+only `--again --yes` sends it again). Each change is logged, listed by `mail-triage deleted` under "Series changed by
+hand" (a lost one as MAY HAVE GONE), and written to the journal with its undo (`mail-triage cancel <new id> --series`
+for the new series; `series-end <old id> --after <old end>` or `--no-end` for the old). An undo can't bring back an
+exception the change took away. A journal run (`--writes journal`) writes nothing and records nothing.
 
 ## Sending a draft: `drafts` and `send-draft` (1.36.0)
 

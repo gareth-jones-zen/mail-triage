@@ -14,7 +14,11 @@ public sealed record InvitePerson(string Address, string? Name, bool Optional, b
 
 /// <summary>Everything an invitation says: what the preview shows is built from this, and so is what's sent.</summary>
 public sealed record InviteDraft(string Subject, DateTime Start, DateTime End, IReadOnlyList<InvitePerson> People, string Body,
-    HoldRoom? Room, string? Location, bool Online);
+    HoldRoom? Room, string? Location, bool Online)
+{
+    /// <summary>A recurring invitation's pattern (1.38.0: --repeat), starting on Start's date; null for a one-off.</summary>
+    public Recurrence? Repeat { get; init; }
+}
 
 /// <summary>The body of an invitation: plain text with paragraphs (blank lines between) and `- ` bullet lines, nothing
 /// else. Turned into simple HTML with everything escaped, and shown in the preview as it will read.</summary>
@@ -123,6 +127,8 @@ public static class SendInvites
         e["responseRequested"] = true;
         if (!draft.Online)
             e["isOnlineMeeting"] = false;
+        if (draft.Repeat is { } repeat)
+            e["recurrence"] = repeat.ToJson();
         return e;
     }
 
@@ -159,7 +165,8 @@ public static class SendInvites
     public static string Key(InviteDraft draft)
     {
         var people = string.Join(",", draft.People.Select(p => p.Address.ToLowerInvariant()).Order(StringComparer.Ordinal));
-        var text = $"{PyTime.Strftime(draft.Start, "%Y-%m-%dT%H:%M")}|{PyTime.Strftime(draft.End, "%Y-%m-%dT%H:%M")}|{draft.Subject}|{people}";
+        var text = $"{PyTime.Strftime(draft.Start, "%Y-%m-%dT%H:%M")}|{PyTime.Strftime(draft.End, "%Y-%m-%dT%H:%M")}|{draft.Subject}|{people}"
+                   + (draft.Repeat is { } repeat ? $"|{repeat.Words(draft.Start.TimeOfDay, draft.End.TimeOfDay)}" : "");
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     }
 
@@ -209,7 +216,8 @@ public static class SendInvites
         var optional = d.People.Count(p => p.Optional);
         return $"\"{d.Subject}\", {When(d.Start, d.End)}, to {d.People.Count} {(d.People.Count == 1 ? "person" : "people")}"
                + (optional > 0 ? $" ({optional} optional)" : "") + (d.Room is null ? "" : $", room {d.Room.Name}")
-               + (d.Location is { Length: > 0 } l ? $", at {l}" : "") + (d.Online ? ", Teams" : ", no Teams");
+               + (d.Location is { Length: > 0 } l ? $", at {l}" : "") + (d.Online ? ", Teams" : ", no Teams")
+               + (d.Repeat is { } r ? $", repeating {r.PatternWords()}, {r.RangeWords()}" : "");
     }
 
     /// <summary>The preview: exactly what will go.</summary>
@@ -227,6 +235,11 @@ public static class SendInvites
         }
         Field("Subject", [d.Subject]);
         Field("When", [When(d.Start, d.End)]);
+        if (d.Repeat is { } repeat)
+        {
+            Field("Repeats", [$"{repeat.PatternWords()}, {repeat.RangeWords()}: a series"]);
+            Field("First 4", [string.Join(", ", repeat.Dates().Take(4).Select(x => PyTime.Strftime(x, "%a %d %b")))]);
+        }
         Field("To", d.People.Where(p => !p.Optional).Select(p => p.Shown));
         Field("Optional", d.People.Where(p => p.Optional).Select(p => p.Shown));
         if (d.Room is { } room)
@@ -255,6 +268,30 @@ public static class SendInvites
         {
             lines.Add("  Body:");
             lines.AddRange(body.Select(l => l.Length == 0 ? "    |" : $"    | {l}"));
+        }
+        return lines;
+    }
+
+    /// <summary>A recurring invitation's first dates (--check, default 8) against your calendar, your leave and each person's
+    /// free/busy and leave (1.38.0): clashes warn, never refuse.</summary>
+    internal static List<string> RepeatClashes(Settings settings, Calendar calendar, InviteDraft d, string? check)
+    {
+        var count = int.TryParse(check, System.Globalization.CultureInfo.InvariantCulture, out var c) && c > 0 ? c : 8;
+        var slots = d.Repeat!.Dates().Take(count).Select(x => (x.ToDateTime(TimeOnly.MinValue) + d.Start.TimeOfDay, x.ToDateTime(TimeOnly.MinValue) + d.End.TimeOfDay)).ToList();
+        var lines = new List<string>();
+        try
+        {
+            var clashes = new SeriesClashes(settings, calendar, d.People.Where(p => !p.External).Select(p => (p.Address, p.Name ?? "")).ToList(),
+                DateOnly.FromDateTime(slots[0].Item1), DateOnly.FromDateTime(slots[^1].Item2), null, []);
+            for (var i = 0; i < slots.Count; i++)
+            {
+                var found = clashes.At(slots[i].Item1, slots[i].Item2);
+                lines.Add($"  {(i == 0 ? $"Next {slots.Count}" : ""),-9} {PyTime.Strftime(slots[i].Item1, "%a %d %b %H:%M")}  {(found.Count == 0 ? "clear" : string.Join("; ", found))}");
+            }
+        }
+        catch (Exception error) when (error is not M365Graph.SignInNeededException)
+        {
+            lines.Add($"  (Couldn't read the calendars, so the dates aren't checked: {PyStr.Head(error.Message, 120)})");
         }
         return lines;
     }
@@ -374,9 +411,14 @@ public static class SendInvites
         }
         var people = to.Select(a => new InvitePerson(a, Name(a), false, External(a)))
             .Concat(optional.Select(a => new InvitePerson(a, Name(a), true, External(a)))).ToList();
-        var draft = new InviteDraft(subject, start, end, people, body, room, args.Value("--location"), !args.Flag("--no-online"));
-
         var calendar = new Calendar(graph, door.Calendar);
+        var (repeat, repeatRefusal) = Repeat.Parse(args.Value("--repeat"), args.Value("--until"), args.Value("--count"), DateOnly.FromDateTime(start), calendar.Timezone);
+        if (repeatRefusal is not null)
+        {
+            Err(repeatRefusal + " Nothing sent.");
+            return 2;
+        }
+        var draft = new InviteDraft(subject, start, end, people, body, room, args.Value("--location"), !args.Flag("--no-online")) { Repeat = repeat };
         JsonObject? hold = null;
         if (args.Value("--replace-hold") is { } holdId)
         {
@@ -404,6 +446,9 @@ public static class SendInvites
         {
             foreach (var line in Preview(draft, hold, settings.HoldRooms))
                 Out(line);
+            if (repeat is not null)
+                foreach (var line in RepeatClashes(settings, calendar, draft, args.Value("--check")))
+                    Out(line);
             Out("Nothing sent. Run again with --yes to send it.");
             return 0;
         }

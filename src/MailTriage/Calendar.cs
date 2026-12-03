@@ -109,8 +109,13 @@ public sealed class Calendar : ICalendar
     /// <summary>Create a hold (no people: Holds.Body; a room only if it's one of `allowedRooms`), in this calendar's zone. The
     /// created event, or null if journalled.</summary>
     public JsonObject? Hold(string subject, DateTime start, DateTime end, string body = "", string? location = null, bool online = false,
-        HoldRoom? room = null, IReadOnlyCollection<string>? allowedRooms = null) =>
-        writer.Hold(Holds.Body(subject, start, end, Timezone, body, location, online, room), allowedRooms);
+        HoldRoom? room = null, IReadOnlyCollection<string>? allowedRooms = null, Recurrence? repeat = null)
+    {
+        var e = Holds.Body(subject, start, end, Timezone, body, location, online, room);
+        if (repeat is not null)
+            e["recurrence"] = repeat.ToJson();   // 1.38.0: a recurring hold, still with no people on it
+        return writer.Hold(e, allowedRooms);
+    }
 
     /// <summary>Send an invitation (1.24.0): SendInvites.Body in this calendar's zone, through the writer, which checks every
     /// attendee against what was approved. The created event, or null if journalled.</summary>

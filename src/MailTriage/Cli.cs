@@ -83,17 +83,36 @@ public static class Cli
                                             who gets an update and anything it would clash with
             mail-triage hold 2026-11-25T16:15 17:00 "Hold: ITS in FibreHub" [--body TEXT | --body-file FILE]
                 [--location TEXT | --room ROOM]
-                [--online] [--yes]           a hold in your own calendar, never inviting people (you add them and send);
+                [--online] [--repeat weekly|fortnightly|"every N weeks" [--until DATE | --count N]] [--yes]
+                                            a hold in your own calendar, never inviting people (you add them and send);
                                             --room books a room from [hold] rooms (its address or name);
                                             without --yes, shows what it would create; --online makes it a Teams
                                             meeting, whose join details can't be removed afterwards
             mail-triage send-invite 2026-12-01T10:00 10:30 "Subject" --to ADDR[,ADDR...] [--optional ADDR,...]
                 [--body TEXT | --body-file FILE] [--room ROOM | --location TEXT] [--no-online]
-                [--replace-hold EVENT_ID] [--yes]
+                [--replace-hold EVENT_ID] [--repeat weekly|fortnightly|"every N weeks" [--until DATE | --count N]] [--yes]
                                             send a meeting invitation from your calendar, once you've approved the
                                             wording: without --yes, shows exactly what would go; a Teams meeting
                                             unless --no-online; --room from [hold] rooms; --replace-hold deletes that
-                                            hold once the invite is created; never sent twice
+                                            hold once the invite is created; never sent twice; --repeat makes it a
+                                            series (on the start's weekday), its first dates checked in the preview
+            mail-triage series --find TEXT  your recurring series whose subject contains TEXT (a date in the next --days,
+                                            default 180): id, pattern, who organises it
+            mail-triage series <event id> [--json]   one series: pattern, range, people, room, Teams, whether anything
+                                            has happened yet, the next 12 dates with what's moved or cancelled
+            mail-triage series-end <event id> --after DATE | --no-end [--yes]
+                                            end one of your series on its last occurrence on or before DATE (or take its end
+                                            away); attendees get an update; without --yes, what goes
+            mail-triage series-change <event id> [--from DATE] [--day DAY[,DAY]] [--start HH:MM] [--end HH:MM | --minutes N]
+                [--every N | --weekly | --fortnightly] [--until DATE | --count N] [--end-old-after DATE]
+                [--note TEXT | --note-file FILE] [--body-file FILE] [--room ROOM | --no-room] [--check N] [--recancel]
+                [--whole] [--again] [--yes]
+                                            change one of your weekly series from a date: a NEW series from --from (default:
+                                            the next date), then the old one ended before it (two writes, never resent blind);
+                                            what's left out stays as it is; a new Teams meeting if it's online; the note goes
+                                            at the top of the new invitation; the preview checks the next dates (yours, leave,
+                                            the people's free/busy) and the other fortnight; --whole changes all of it, only
+                                            when nothing has happened yet; never a series you don't organise
             mail-triage respond <event id> accept|tentative|decline [--note TEXT] [--series] [--yes]
                                             answer a meeting you're invited to, whatever you said before (accepted,
                                             tentative or not yet); one occurrence unless --series; without --yes, shows
@@ -122,7 +141,8 @@ public static class Cli
                                             send it, once, only if it's still what that preview showed; never sent
                                             twice, and never resent after a lost answer (check Sent Items); no undo
 
-            A write by hand whose answer was lost (move, leave --decline, invite, respond, cancel, hold, restore) is
+            A write by hand whose answer was lost (move, leave --decline, invite, respond, cancel, hold, restore, series-end,
+            series-change) is
             recorded: the next preview or --yes for it reads the event again, says if it went, and otherwise skips it
             (exit 1); --again sends it, once you've checked Outlook.
 
@@ -136,7 +156,7 @@ public static class Cli
     private static readonly string[] Commands =
         ["config", "sign-in", "run", "list", "delete", "resolve", "keep", "clear", "watch", "deleted", "summary", "raised", "which", "invite", "file",
          "move", "hold", "send-invite", "respond", "cancel", "sent", "leave", "one-to-ones", "double-bookings", "days-off", "autostart", "handle", "forward", "restore",
-         "kept", "requeue", "drafts", "send-draft"];
+         "kept", "requeue", "drafts", "send-draft", "series", "series-end", "series-change"];
 
     /// <summary>The parsed command line.</summary>
     internal sealed class Args
@@ -171,8 +191,14 @@ public static class Cli
         ["leave"] = (["--decline", "--yes", "--again"], ["--days", "--note"]),
         ["one-to-ones"] = (["--dry-run"], ["--days"]),
         ["days-off"] = ([], ["--days"]),
-        ["hold"] = (["--yes", "--online", "--again"], ["--body", "--body-file", "--location", "--room"]),
-        ["send-invite"] = (["--yes", "--no-online"], ["--to", "--optional", "--body", "--body-file", "--location", "--room", "--replace-hold"]),
+        ["hold"] = (["--yes", "--online", "--again"], ["--body", "--body-file", "--location", "--room", "--repeat", "--until", "--count"]),
+        ["send-invite"] = (["--yes", "--no-online"], ["--to", "--optional", "--body", "--body-file", "--location", "--room", "--replace-hold",
+            "--repeat", "--until", "--count", "--check"]),
+        ["series"] = (["--json"], ["--find", "--days"]),
+        ["series-end"] = (["--yes", "--again", "--no-end"], ["--after"]),
+        ["series-change"] = (["--yes", "--again", "--whole", "--no-room", "--recancel", "--weekly", "--fortnightly"],
+            ["--from", "--day", "--start", "--end", "--minutes", "--every", "--until", "--count", "--note", "--note-file", "--body-file", "--room",
+             "--check", "--end-old-after"]),
         ["respond"] = (["--yes", "--series", "--again"], ["--note"]),
         ["cancel"] = (["--yes", "--series", "--again"], ["--note"]),
         ["sent"] = (["--yes"], []),
@@ -303,6 +329,32 @@ public static class Cli
                 if (a.Value("--location") is not null && a.Value("--room") is not null)
                     throw new UsageException("argument --room: not allowed with argument --location (the room is the location)");
                 break;
+            case "series":
+                if (a.Value("--find") is null)
+                    Count(1, 1, "event (or --find TEXT)");
+                else
+                    Count(0, 0, "");
+                break;
+            case "series-end":
+                Count(1, 1, "event");
+                if ((a.Value("--after") is null) == !a.Flag("--no-end"))
+                    throw new UsageException("give one of --after DATE and --no-end");
+                break;
+            case "series-change":
+                Count(1, 1, "event");
+                if (new[] { a.Flag("--weekly"), a.Flag("--fortnightly"), a.Value("--every") is not null }.Count(x => x) > 1)
+                    throw new UsageException("give one of --weekly, --fortnightly and --every N");
+                if (a.Value("--end") is not null && a.Value("--minutes") is not null)
+                    throw new UsageException("argument --minutes: not allowed with argument --end");
+                if (a.Value("--until") is not null && a.Value("--count") is not null)
+                    throw new UsageException("argument --count: not allowed with argument --until");
+                if (a.Value("--note") is not null && a.Value("--note-file") is not null)
+                    throw new UsageException("argument --note-file: not allowed with argument --note");
+                if (a.Value("--room") is not null && a.Flag("--no-room"))
+                    throw new UsageException("argument --no-room: not allowed with argument --room");
+                if (a.Flag("--whole") && (a.Value("--end-old-after") is not null || a.Flag("--recancel")))
+                    throw new UsageException("--whole changes the series in place: --end-old-after and --recancel are for a split");
+                break;
             case "autostart":
                 Count(1, 1, "action");
                 if (a.Positional[0] is not ("on" or "off" or "restart" or "status"))
@@ -312,7 +364,7 @@ public static class Cli
                 Count(0, 0, "");
                 break;
         }
-        foreach (var name in new[] { "--days" })
+        foreach (var name in new[] { "--days", "--check" })
             if (a.Value(name) is { } days && !long.TryParse(days, out _))
                 throw new UsageException($"argument {name}: invalid int value: {Py.ReprString(days)}");
         return a;
@@ -450,6 +502,12 @@ public static class Cli
                 return HoldCommand(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
             if (args.Command == "send-invite")
                 return SendInvites.Run(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+            if (args.Command == "series")   // 1.38.0: reads only
+                return SeriesCommands.Show(args, settings, graph, host);
+            if (args.Command == "series-end")
+                return SeriesCommands.End(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+            if (args.Command == "series-change")
+                return SeriesCommands.Change(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
             if (args.Command is "respond" or "cancel")
                 return CalendarWrites.Run(args.Command, args.Positional, args.Value("--note") ?? "", args.Flag("--series"), args.Flag("--yes"),
                     args.Flag("--again"), settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host.Out, host.Err);
@@ -1027,10 +1085,22 @@ public static class Cli
                 return 2;
             }
         }
+        var calendar = new Calendar(graph, door.Calendar);
+        var (repeat, repeatRefusal) = Repeat.Parse(args.Value("--repeat"), args.Value("--until"), args.Value("--count"), DateOnly.FromDateTime(start), calendar.Timezone);
+        if (repeatRefusal is not null)
+        {
+            Print(host.Err, repeatRefusal + " Nothing written.");
+            return 2;
+        }
+        if (repeat is not null && end.Date != start.Date)
+        {
+            Print(host.Err, "A repeating hold starts and ends on the same day. Nothing written.");
+            return 2;
+        }
         var what = $"\"{subject}\", {PyTime.Strftime(start, "%a %d %b %H:%M")}-{PyTime.Strftime(end, "%H:%M")}, busy, "
                    + (room is null ? "no attendees" : $"books {room.Name}; no people invited")
-                   + (room is null && location is { Length: > 0 } ? $", at {location}" : "") + (online ? ", a Teams meeting" : "");
-        var calendar = new Calendar(graph, door.Calendar);
+                   + (room is null && location is { Length: > 0 } ? $", at {location}" : "") + (online ? ", a Teams meeting" : "")
+                   + (repeat is null ? "" : $", repeating {repeat.PatternWords()}, {repeat.RangeWords()}");
         // 1.30.0: an earlier hold of this time and subject whose answer was lost: is it in the calendar now?
         var again = args.Flag("--again");
         var holdKey = UnconfirmedWrites.HoldKey(subject, start, end);
@@ -1065,7 +1135,7 @@ public static class Cli
         JsonObject? created;
         try
         {
-            created = calendar.Hold(subject, start, end, body, location, online, room, settings.HoldRooms.Select(r => r.Address).ToList());
+            created = calendar.Hold(subject, start, end, body, location, online, room, settings.HoldRooms.Select(r => r.Address).ToList(), repeat);
         }
         catch (M365Graph.GraphRequestException error) when ((int)error.Status is >= 400 and < 500)
         {
