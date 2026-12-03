@@ -1115,9 +1115,25 @@ skips it for one run. Off (the default), nothing reads or writes a Teams meeting
   for a few times over about 12 seconds, as it can take a moment to appear) and one `PATCH /me/onlineMeetings/{id}` sends
   **only the options that differ**: `allowedPresenters`, `lobbyBypassSettings`, `allowedLobbyAdmitters`,
   `allowMeetingChat`, `allowTeamworkReactions`, `allowAttendeeToEnableCamera`, `allowAttendeeToEnableMic`,
-  `isEntryExitAnnounced`, `allowRecording`, `allowTranscription`, `recordAutomatically`,
+  `isEntryExitAnnounced`, `allowRecording`, `allowTranscription`, `recordAutomatically`, `meetingSpokenLanguageTag`,
   `allowCopyingAndSharingMeetingContent`, `allowLiveShare`, `allowBreakoutRooms`, `allowPowerPointSharing`,
   `allowWhiteboard`, `watermarkProtection` (all in Graph v1.0's onlineMeeting update, checked 3 Dec 2026). It tells no one.
+- **The spoken language** (1.41.1; `meetingSpokenLanguageTag`, Teams' meeting language, used for transcription) is
+  copied too: a new meeting has none, which Teams shows as English (US), so without it a split of an English (UK)
+  meeting transcribes as US English. Graph reads it in lower case (`en-gb`); case alone isn't a difference.
+- **Then the new meeting is read back** (1.41.1) and compared with the old one on every copyable option, not only those
+  sent, so an option the change didn't keep, or one something reset, is caught: "Read back: the new meeting has the old
+  one's options", or "Read back: STILL DIFFERENT on the new meeting: set them by hand in its Meeting options in Teams:
+  <link>" with each one ("spoken language (for transcription): en-gb on the old meeting, the new one reads en-us").
+  Read twice, 3 s apart, while something differs; never sent again; a read that fails says so. The copy and step 2
+  stand whatever it finds.
+- **Every read asks for Graph's newer enum members** (`Prefer: include-unknown-enum-members`), so a lobby of "people who
+  were invited" (`invited`) or "people in my org" (`organizationExcludingGuests`) reads as itself; a value Graph still
+  can't name (`unknownFutureValue`) is never sent and is listed to set by hand.
+- **The lobby in Teams' words:** `lobbyBypassSettings.scope` `organizationAndFederated` is what Teams' Meeting options
+  shows as "People in my org, trusted orgs, and guests" (checked 3 Dec 2026, on both meetings of a split). v1.0 expresses
+  it fully: Graph documents that scope as the organisation, trusted organisations **and guests** (there is no separate
+  "...and guests" value, in v1.0 or beta), so it's copied as it reads.
 - **Not copied, and listed to set by hand:** `shareMeetingChatHistoryDefault` and `allowParticipantsToChangeName` (Graph
   reads them but its update doesn't take them), and presenters set to specific people (`roleIsPresenter`: Graph takes it
   only with every attendee's role in the same change, which would rewrite the meeting's people).
@@ -1128,8 +1144,10 @@ skips it for one run. Off (the default), nothing reads or writes a Teams meeting
   PATCH sets fixed values, so nothing is sent blind).
 - `--whole` keeps the same Teams meeting, so there's nothing to copy; `send-invite --repeat` makes a new meeting from
   nothing and copies nothing.
-- **Not yet checked against a real tenant:** whether Graph lets a calendar-made meeting's options be read and changed
-  this way, and whether Teams' "record and transcribe automatically" is `recordAutomatically` alone.
+- **Checked against a real tenant** (3 Dec 2026, a no-attendee test series): Graph reads and changes a calendar-made
+  meeting's options this way; Teams' "Record and transcribe automatically" is `recordAutomatically` alone; options set on
+  Teams' Meeting options page read back through Graph as set; v1.0 and beta return the same options (nothing here needs
+  beta); and a `meetingSpokenLanguageTag` PATCH reads back as sent.
 
 ### Never resent blind
 

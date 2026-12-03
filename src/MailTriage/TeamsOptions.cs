@@ -18,7 +18,8 @@ public static class TeamsOptions
 
     /// <summary>The options copied: every one Graph v1.0's onlineMeeting update takes that a meeting's organiser sets in
     /// Teams' Meeting options (checked against learn.microsoft.com, onlinemeeting-update, 3 Dec 2026). With the words the
-    /// preview uses.</summary>
+    /// preview uses. The spoken language (1.41.1) is Teams' meeting language, used for transcription: a new meeting has
+    /// none, which Teams shows as English (US).</summary>
     public static readonly IReadOnlyList<(string Key, string Words)> Copyable =
     [
         ("allowedPresenters", "who can present"),
@@ -32,6 +33,7 @@ public static class TeamsOptions
         ("allowRecording", "recording"),
         ("allowTranscription", "transcription"),
         ("recordAutomatically", "record automatically"),
+        ("meetingSpokenLanguageTag", "spoken language (for transcription)"),
         ("allowCopyingAndSharingMeetingContent", "copying and sharing content"),
         ("allowLiveShare", "Live Share"),
         ("allowBreakoutRooms", "breakout rooms"),
@@ -47,6 +49,14 @@ public static class TeamsOptions
         ("allowParticipantsToChangeName", "participants can rename themselves"),
     ];
 
+    /// <summary>Asks Graph for the newer members of its evolvable enums (the lobby's invited and
+    /// organizationExcludingGuests), so a read shows them rather than unknownFutureValue.</summary>
+    public static readonly IReadOnlyDictionary<string, string> PreferAllEnums =
+        new Dictionary<string, string> { ["Prefer"] = "include-unknown-enum-members" };
+
+    /// <summary>Graph's name for a value it has no member for: never copied (Graph says not to send it).</summary>
+    private const string Unknown = "unknownFutureValue";
+
     /// <summary>"Specific people" as presenters: Graph takes it only with every attendee's role in the same PATCH, which this
     /// doesn't send (it would rewrite the meeting's people), so it's left for the owner.</summary>
     private const string RoleIsPresenter = "roleIsPresenter";
@@ -61,7 +71,7 @@ public static class TeamsOptions
     public static JsonObject? Find(IGraph graph, string joinUrl)
     {
         var reader = graph as ReadOnlyGraph ?? new ReadOnlyGraph(graph);
-        return reader.Request(FindUrl(joinUrl), scopes: Scopes).Get("value").Objects().FirstOrDefault();
+        return reader.Request(FindUrl(joinUrl), scopes: Scopes, headers: PreferAllEnums).Get("value").Objects().FirstOrDefault();
     }
 
     /// <summary>A value in words: on/off, the text, or an object's parts ("scope organizer, dial-in bypass off").</summary>
@@ -99,7 +109,9 @@ public static class TeamsOptions
                 continue;
             if (key == "allowedPresenters" && want is JsonValue p && p.GetValueKind() == JsonValueKind.String && p.GetValue<string>() == RoleIsPresenter)
                 continue;
-            if (!Same(want, now.Get(key)))
+            if (HasUnknown(want))
+                continue;
+            if (!Same(key, want, now.Get(key)))
                 patch[key] = Clean(want);
         }
         return patch;
@@ -112,14 +124,40 @@ public static class TeamsOptions
         var lines = new List<string>();
         if (old.Str("allowedPresenters") == RoleIsPresenter && now?.Str("allowedPresenters") != RoleIsPresenter)
             lines.Add("who can present: specific people (name them in Teams)");
+        foreach (var (key, words) in Copyable)
+            if (old.Get(key) is { } want && HasUnknown(want) && (now is null || !Same(key, want, now.Get(key))))
+                lines.Add($"{words}: a value Graph can't name ({Value(want)})");
         foreach (var (key, words) in NotCopyable)
-            if (old.Get(key) is { } want && (now is null || !Same(want, now.Get(key))))
+            if (old.Get(key) is { } want && (now is null || !Same(key, want, now.Get(key))))
                 lines.Add($"{words}: {Value(want)}");
         return lines;
     }
 
-    /// <summary>Equal as JSON, an object's own Graph annotations (@odata.type) aside.</summary>
-    private static bool Same(JsonNode? a, JsonNode? b) => JsonNode.DeepEquals(Clean(a), Clean(b));
+    /// <summary>After the PATCH (1.41.1): each option the new meeting, read back, still doesn't have as the old one does,
+    /// "spoken language (for transcription): en-gb on the old meeting, the new one reads nothing". Every copyable option
+    /// is compared, not only those sent, so a change the PATCH itself caused shows too. Empty when they match.</summary>
+    public static List<string> StillDifferent(JsonObject old, JsonObject back) =>
+        Differences(old, back).Select(kv =>
+        {
+            var words = Copyable.First(c => c.Key == kv.Key).Words;
+            var reads = back.Get(kv.Key) is { } now ? Value(now) : "nothing";
+            return $"{words}: {Value(kv.Value)} on the old meeting, the new one reads {reads}";
+        }).ToList();
+
+    private static bool HasUnknown(JsonNode? value) => value switch
+    {
+        JsonValue v when v.GetValueKind() == JsonValueKind.String => v.GetValue<string>() == Unknown,
+        JsonObject o => o.Any(kv => HasUnknown(kv.Value)),
+        _ => false,
+    };
+
+    /// <summary>Equal as JSON, an object's own Graph annotations (@odata.type) aside; a language tag ignoring case (Graph
+    /// reads "en-gb" for what Teams shows as English (UK)).</summary>
+    private static bool Same(string key, JsonNode? a, JsonNode? b) =>
+        key == "meetingSpokenLanguageTag" && a is JsonValue x && b is JsonValue y
+            && x.GetValueKind() == JsonValueKind.String && y.GetValueKind() == JsonValueKind.String
+            ? string.Equals(x.GetValue<string>(), y.GetValue<string>(), StringComparison.OrdinalIgnoreCase)
+            : JsonNode.DeepEquals(Clean(a), Clean(b));
 
     private static JsonNode? Clean(JsonNode? node)
     {

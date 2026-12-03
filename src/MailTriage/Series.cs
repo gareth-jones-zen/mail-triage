@@ -1206,7 +1206,53 @@ public static class SeriesCommands
         Triage.RecordCalendarWrite(settings, "Series changed by hand", s.Subject, start, settings.Email ?? "",
             $"Teams meeting options copied to the new series: {string.Join("; ", words)}", "series-change", newId);
         log($"series-change: Teams options copied to {newId}: {string.Join(", ", patch.Select(kv => kv.Key))}");
+        ReadBack(graph, old, join, now.Str("meetingOptionsWebUrl"), newId, sleep, log, Out);
         return "done";
+    }
+
+    /// <summary>How many times the new meeting is read back after the copy while something still differs (Graph may take
+    /// a moment to show a change).</summary>
+    internal const int ReadBackTries = 2;
+
+    /// <summary>After the PATCH (1.41.1): the new meeting read back and compared with the old one on every copyable option,
+    /// so anything the PATCH didn't set, or that something reset, is reported to set by hand (3 Dec 2026: the spoken
+    /// language, not then copied, left the new meeting in English (US)). Reads only; the copy stands whatever it finds.</summary>
+    private static void ReadBack(IGraph graph, JsonObject old, string join, string? optionsUrl, string newId, Action<TimeSpan> sleep,
+        Action<string> log, Action<string> Out)
+    {
+        List<string>? still = null;
+        try
+        {
+            for (var n = 1; n <= ReadBackTries; n++)
+            {
+                if (n > 1)
+                    sleep(FindWait);
+                still = TeamsOptions.Find(graph, join) is { } back ? TeamsOptions.StillDifferent(old, back) : null;
+                if (still is { Count: 0 })
+                    break;
+            }
+        }
+        catch (Exception error) when (error is not WriteRefusedException)
+        {
+            Out($"   Read back: couldn't read the new meeting ({TeamsOptions.Why(error)}): check its Meeting options in Teams.");
+            log($"series-change: Teams options read back from {newId} failed: {TeamsOptions.Why(error)}");
+            return;
+        }
+        if (still is null)
+        {
+            Out("   Read back: the new meeting isn't found by its join link: check its Meeting options in Teams.");
+            log($"series-change: Teams options read back from {newId}: not found");
+            return;
+        }
+        if (still.Count == 0)
+        {
+            Out("   Read back: the new meeting has the old one's options.");
+            return;
+        }
+        Out($"   Read back: STILL DIFFERENT on the new meeting: set them by hand in its Meeting options in Teams{(optionsUrl is { Length: > 0 } ? $": {optionsUrl}" : "")}");
+        foreach (var line in still)
+            Out($"     {line}");
+        log($"series-change: Teams options read back from {newId}, still different: {string.Join("; ", still)}");
     }
 
     /// <summary>Both steps went, but the options copy's answer was lost: the new meeting is read again and only what still

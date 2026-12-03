@@ -103,6 +103,20 @@ public sealed class SeriesTests : IDisposable
         public Exception? MeetingPatchFails { get; set; }
         public bool MeetingPatchLands { get; set; }
 
+        /// <summary>1.41.1: options a meeting-options PATCH doesn't keep (Graph answers 200 but the read shows the old value).</summary>
+        public HashSet<string> PatchIgnores { get; } = [];
+
+        /// <summary>1.41.1: what else a meeting-options PATCH changes on the meeting (a reset the PATCH itself causes).</summary>
+        public Action<JsonObject>? PatchSideEffect { get; set; }
+
+        /// <summary>1.41.1: thrown on reading an online meeting once a meeting-options PATCH has gone (the read back refused).</summary>
+        public Exception? ReadBackRefused { get; set; }
+
+        /// <summary>The headers each online-meeting read was sent with.</summary>
+        public List<IReadOnlyDictionary<string, string>?> MeetingReadHeaders { get; } = [];
+
+        private bool meetingPatched;
+
         public IEnumerable<JsonObject> Writes => Calls.Where(c => c.Method != "GET" && !c.Url.Contains("getSchedule")).Select(c => (JsonObject)c.Body!);
 
         private static Dictionary<string, string> Query(string url) =>
@@ -165,8 +179,11 @@ public sealed class SeriesTests : IDisposable
             {
                 if (method == "GET")
                 {
+                    MeetingReadHeaders.Add(headers);
                     if (MeetingsRefused is { } refused)
                         throw refused;
+                    if (meetingPatched && ReadBackRefused is { } backRefused)
+                        throw backRefused;
                     var filter = Uri.UnescapeDataString(url[(url.IndexOf("$filter=", StringComparison.Ordinal) + "$filter=".Length)..]);
                     Assert.StartsWith("JoinWebUrl eq '", filter);
                     var join = filter["JoinWebUrl eq '".Length..^1];
@@ -178,7 +195,10 @@ public sealed class SeriesTests : IDisposable
                 if (MeetingPatchFails is { } fails && !MeetingPatchLands)
                     throw fails;
                 foreach (var (k, v) in (JsonObject)body!)
-                    meeting[k] = v!.DeepClone();
+                    if (!PatchIgnores.Contains(k))
+                        meeting[k] = v!.DeepClone();
+                PatchSideEffect?.Invoke(meeting);
+                meetingPatched = true;
                 if (MeetingPatchFails is { } lost)
                     throw lost;
                 return (JsonObject)meeting.DeepClone();
@@ -596,8 +616,9 @@ public sealed class SeriesTests : IDisposable
         Assert.Equal("organizer", patch.Str("allowedPresenters"));
         Assert.Equal("organizer", patch.Get("lobbyBypassSettings").Str("scope"));
         Assert.True(patch["recordAutomatically"]!.GetValue<bool>());
-        // Found by its join link, URL-encoded inside the quotes, after two reads that found nothing.
-        Assert.Equal(3, graph.Calls.Count(c => c.Method == "GET" && c.Url.StartsWith("/me/onlineMeetings?$filter=", StringComparison.Ordinal)
+        // Found by its join link, URL-encoded inside the quotes, after two reads that found nothing; then read back once
+        // (1.41.1), as nothing differed.
+        Assert.Equal(4, graph.Calls.Count(c => c.Method == "GET" && c.Url.StartsWith("/me/onlineMeetings?$filter=", StringComparison.Ordinal)
             && c.Url.Contains("meeting_new", StringComparison.Ordinal) && !c.Url.Contains(' ', StringComparison.Ordinal)));
         Assert.Contains("Teams options copied from the old meeting: who can present: organizer; who bypasses the lobby: scope organizer, dial-in bypass off; record automatically: on", output);
         Assert.Contains("Not copyable (Graph can't set them): chat history shared with people added later: all", output);
@@ -764,6 +785,111 @@ public sealed class SeriesTests : IDisposable
         var journal = WriteDoor.Journaling();
         journal.Calendar.PatchMeetingOptions("om-new", new JsonObject { ["recordAutomatically"] = true });
         Assert.Equal("""PATCH /me/onlineMeetings/om-new {"recordAutomatically": true}""", journal.Journal.Single().Text);
+    }
+
+    // ---- the spoken language and the read back (1.41.1) ------------------------------------------------------------------
+
+    /// <summary>The PATCH bodies sent to the new meeting.</summary>
+    private static List<JsonObject> MeetingPatches(Graph graph) =>
+        graph.Calls.Where(c => c.Method == "PATCH" && c.Url == "/me/onlineMeetings/om-new").Select(c => (JsonObject)c.Body!).ToList();
+
+    private static int ReadsOfTheNewMeeting(Graph graph) =>
+        graph.Calls.Count(c => c.Method == "GET" && c.Url.StartsWith("/me/onlineMeetings?$filter=", StringComparison.Ordinal) && c.Url.Contains("meeting_new", StringComparison.Ordinal));
+
+    [Fact]
+    public void the_spoken_language_is_copied_and_the_new_meeting_read_back()
+    {
+        // 3 Dec 2026: the old meeting in English (UK), the new one with no language (Teams shows English (US)).
+        CopyOn();
+        var graph = new Graph();
+        graph.Meetings[OldJoin]["meetingSpokenLanguageTag"] = "en-gb";
+        var (preview, previewOut) = Run(graph, ToFridays);
+        Assert.Equal(0, preview);
+        Assert.Contains("spoken language (for transcription): en-gb", previewOut);
+
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        var patch = Assert.Single(MeetingPatches(graph));
+        Assert.Equal(["allowedPresenters", "lobbyBypassSettings", "recordAutomatically", "meetingSpokenLanguageTag"], patch.Select(kv => kv.Key));
+        Assert.Equal("en-gb", patch.Str("meetingSpokenLanguageTag"));
+        Assert.Contains("spoken language (for transcription): en-gb", output);
+        Assert.Contains("Read back: the new meeting has the old one's options.", output);
+        Assert.DoesNotContain("STILL DIFFERENT", output);
+        // Every read asks for the newer enum members, so a lobby of "invited" isn't read as unknownFutureValue.
+        Assert.All(graph.MeetingReadHeaders, h => Assert.Equal("include-unknown-enum-members", h!["Prefer"]));
+        Assert.Contains("2) Old series ended after", output);
+        Assert.Null(Record());
+    }
+
+    [Fact]
+    public void a_language_differing_only_in_case_is_not_sent()
+    {
+        CopyOn();
+        var graph = new Graph();
+        foreach (var key in new[] { "allowedPresenters", "lobbyBypassSettings", "recordAutomatically", "shareMeetingChatHistoryDefault" })
+            graph.Meetings[NewJoin][key] = graph.Meetings[OldJoin][key]!.DeepClone();
+        graph.Meetings[OldJoin]["meetingSpokenLanguageTag"] = "en-gb";
+        graph.Meetings[NewJoin]["meetingSpokenLanguageTag"] = "en-GB";
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        Assert.Empty(MeetingPatches(graph));
+        Assert.Contains("the new meeting already has the old one's (nothing to copy)", output);
+    }
+
+    [Fact]
+    public void an_option_the_patch_did_not_keep_is_reported_on_read_back()
+    {
+        CopyOn();
+        var graph = new Graph();
+        graph.Meetings[OldJoin]["meetingSpokenLanguageTag"] = "en-gb";
+        graph.PatchIgnores.Add("meetingSpokenLanguageTag");   // Graph answers 200, but the language doesn't change
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        Assert.Single(MeetingPatches(graph));   // read back, never sent again
+        Assert.Contains("Read back: STILL DIFFERENT on the new meeting: set them by hand in its Meeting options in Teams: https://teams.microsoft.com/meetingOptions/?id=om-new", output);
+        Assert.Contains("     spoken language (for transcription): en-gb on the old meeting, the new one reads nothing", output);
+        Assert.DoesNotContain("     record automatically", output);
+        // Found once before the PATCH, then read back twice (a moment apart) as it still differed.
+        Assert.Equal(1 + SeriesCommands.ReadBackTries, ReadsOfTheNewMeeting(graph));
+        Assert.Contains("2) Old series ended after", output);
+        Assert.Null(Record());   // the copy went: nothing to resume
+    }
+
+    [Fact]
+    public void a_reset_the_patch_itself_causes_is_reported_on_read_back()
+    {
+        // Both meetings in English (UK), so the language isn't sent; but say setting recording resets it to English (US).
+        CopyOn();
+        var graph = new Graph { PatchSideEffect = m => m["meetingSpokenLanguageTag"] = "en-us" };
+        graph.Meetings[OldJoin]["meetingSpokenLanguageTag"] = "en-gb";
+        graph.Meetings[NewJoin]["meetingSpokenLanguageTag"] = "en-gb";
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        Assert.DoesNotContain("meetingSpokenLanguageTag", Assert.Single(MeetingPatches(graph)).Select(kv => kv.Key));
+        Assert.Contains("     spoken language (for transcription): en-gb on the old meeting, the new one reads en-us", output);
+    }
+
+    [Fact]
+    public void a_refused_read_back_says_so_and_the_change_stands()
+    {
+        CopyOn();
+        var graph = new Graph { ReadBackRefused = new GraphRequestException(HttpStatusCode.Forbidden, "GET", "/me/onlineMeetings", "Forbidden") };
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        Assert.Contains("Teams options copied from the old meeting", output);
+        Assert.Contains("Read back: couldn't read the new meeting (403", output);
+        Assert.Contains("2) Old series ended after", output);
+        Assert.Null(Record());
+    }
+
+    [Fact]
+    public void a_value_graph_cannot_name_is_never_sent_and_is_listed_by_hand()
+    {
+        var old = new JsonObject { ["allowedLobbyAdmitters"] = "unknownFutureValue", ["meetingSpokenLanguageTag"] = "en-gb" };
+        var now = new JsonObject { ["allowedLobbyAdmitters"] = "organizerAndCoOrganizersAndPresenters" };
+        Assert.Equal(["meetingSpokenLanguageTag"], TeamsOptions.Differences(old, now).Select(kv => kv.Key));
+        Assert.Contains("who admits from the lobby: a value Graph can't name (unknownFutureValue)", TeamsOptions.ByHand(old, now));
+        Assert.Empty(TeamsOptions.StillDifferent(old, new JsonObject { ["allowedLobbyAdmitters"] = "organizerAndCoOrganizers", ["meetingSpokenLanguageTag"] = "EN-GB" }));
     }
 
     // ---- series-end ------------------------------------------------------------------------------------------------------
