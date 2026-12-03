@@ -86,11 +86,28 @@ public sealed class ScheduleTests : IDisposable
         Assert.DoesNotContain("autostart on`", Status());
     }
 
+    [Fact]
+    public void a_refused_autostart_on_is_one_line_and_exit_1()
+    {
+        dir.Write("config.toml", "[schedule]\nevery_minutes = 5\n" + Folder);
+        var task = new FakeTask { Refuse = new TaskChangeException("Task Scheduler refused the change: access is denied", retry: true) };
+        var output = new StringWriter();
+        var error = new StringWriter();
+        Assert.Equal(1, MailTriage.Cli.Run(["--config", Path.Combine(dir.Path, "config.toml"), "autostart", "on"],
+            new CliHost { Out = output, Err = error, Tasks = _ => task, ProgramDir = dir.Path, Graph = (_, _) => throw new InvalidOperationException() }));
+        Assert.Equal("", output.ToString());
+        Assert.Equal("Task Scheduler refused the change: access is denied. Run `autostart on` again in a minute." + Environment.NewLine,
+            error.ToString());
+    }
+
     private sealed class FakeTask : ITask
     {
         public string Description { get; set; } = "";
         public string Name => "mail-triage watch";
-        public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => "";
+        public TaskChangeException? Refuse { get; set; }   // what Task Scheduler says to a change, when it refuses one
+        public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => Refuse is not null ? throw Refuse : "";
+        public string Enable(string exe, IReadOnlyList<string> args, string? workingDir, TaskSchedule schedule) =>
+            Enable(exe, args, workingDir);
         public bool Disable() => true;
         public bool Stop() => true;
         public IReadOnlyDictionary<string, string>? Status() =>

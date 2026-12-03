@@ -1214,7 +1214,21 @@ public static class Cli
         return 0;
     }
 
+    /// <summary>autostart on|off|restart|status. A change Task Scheduler refuses (busy, another copy's task) is one line
+    /// and exit 1, not a stack trace.</summary>
     private static int AutostartCommand(string action, Settings settings, CliHost host)
+    {
+        try
+        {
+            return ChangeAutostart(action, settings, host);
+        }
+        catch (TaskChangeException error)
+        {
+            return TaskChangeException.Report(error, host.Err, $"autostart {action}");
+        }
+    }
+
+    private static int ChangeAutostart(string action, Settings settings, CliHost host)
     {
         var task = host.Tasks(Autostart.TaskName);
         if (action == "on")
@@ -1238,7 +1252,7 @@ public static class Cli
                     ? $"Restarted '{Autostart.TaskName}': the watcher is running the installed version."
                     : "Autostart is off, so there's nothing to restart. `mail-triage autostart on` turns it on.");
             }
-            catch (InvalidOperationException error)
+            catch (InvalidOperationException error) when (error is not TaskChangeException)
             {
                 Print(host.Err, error.Message);
                 return 1;

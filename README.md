@@ -54,6 +54,9 @@ mail-triage run
 mail-triage autostart on  # a watcher: at once, then every 15 minutes in working hours
 ```
 
+A change Task Scheduler refuses (busy, or the task belongs to another copy) is one line, not a stack trace: why, then
+"Run `autostart on` again in a minute." where trying again may help, and exit 1 (1.37.1).
+
 ## Sharing settings with other tools: `base`
 
 Several tools built on the shared library can keep their common settings in one file, named at the top of each
