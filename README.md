@@ -173,7 +173,9 @@ quickest way to check a new rule. Also: `msal_cache` (share another tool's sign-
 after the laptop wakes or you log on, a run that fails with a sign-in, network or file-lock error is logged as held
 ("settle: held, not notified: ...") and tried again in the watcher's loop after 15 seconds, then every 30 seconds
 (`run --scheduled` the same). Only a failure still there once the window has passed counts and notifies, with "(also
-failing since 08:44, just after waking)". A held line is the retry working, not a fault. A state file another program
+failing since 08:44, just after waking)". A held line is the retry working, not a fault. Graph throttling (a 429, or a
+503 with a Retry-After) is held the same way (1.37.2): every tool runs at once on a wake, and a 429 means nothing was
+done; a write whose answer was lost is still never sent again. A state file another program
 has open for a moment is retried for about 5 seconds, and one that still can't be replaced is named in the error.
 
 **Keep each kind of table together**: all the `[[rule]]`s in one run, then the `[[handler]]`s, and so on. The TOML

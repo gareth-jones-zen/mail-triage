@@ -82,6 +82,52 @@ public sealed class WatcherSettles : TriageBase
     }
 
     [Fact]
+    public void graph_throttling_just_after_waking_is_held_but_a_write_that_may_have_gone_is_not()
+    {
+        // 1.37.2: every tool runs at once on a wake and Graph throttles the burst (3 Dec 2026). A 429 means nothing
+        // was done, so the run is tried again quietly; a write whose answer was lost is never sent again.
+        var utc = new DateTime(2026, 12, 3, 8, 44, 30, DateTimeKind.Utc);
+        var wake = utc.AddSeconds(-30);
+        var runs = 0;
+        var waits = new List<TimeSpan>();
+        var notes = new List<string>();
+        var loops = 0;
+        Watcher.Watch(Config, (_, _) =>
+            {
+                if (++runs < 3)
+                    throw new M365Graph.GraphRequestException(System.Net.HttpStatusCode.TooManyRequests, "POST",
+                        "/me/messages/abc/move", "{\"error\":{\"code\":\"ApplicationThrottled\"}}");
+                return new RunReport(0, 0, 0, 0, 0, 0);
+            }, (title, _) => notes.Add(title), stop: () => loops++ >= 1, sleep: _ => { },
+            now: () => new DateTime(2026, 11, 14, 22, 0, 0),
+            settle: Settled(wake, () => utc, wait => { waits.Add(wait); utc += wait; }));
+        Assert.Equal(3, runs);
+        Assert.Equal([TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30)], waits);
+        Assert.Empty(notes);
+        var log = File.ReadAllText(Config.LogFile);
+        Assert.Contains("settle: held, not notified: triage run failed", log);
+        Assert.Contains("(throttled:", log);
+        Assert.Contains("settle: triage run worked on try 3", log);
+        Assert.DoesNotContain("run failed:", log);
+
+        File.Delete(Config.LogFile);
+        runs = 0;
+        loops = 0;
+        waits.Clear();
+        utc = new DateTime(2026, 12, 3, 9, 44, 30, DateTimeKind.Utc);
+        Watcher.Watch(Config, (_, _) =>
+            {
+                runs++;
+                throw new M365Graph.GraphDeliveryUnknownException("POST", "/me/messages/abc/move", System.Net.HttpStatusCode.ServiceUnavailable, "busy");
+            }, (title, _) => notes.Add(title), stop: () => loops++ >= 1, sleep: _ => { },
+            now: () => new DateTime(2026, 11, 14, 22, 0, 0),
+            settle: Settled(utc.AddSeconds(-30), () => utc, wait => { waits.Add(wait); utc += wait; }));
+        Assert.Equal(1, runs);
+        Assert.Empty(waits);
+        Assert.DoesNotContain("settle: held", File.ReadAllText(Config.LogFile));
+    }
+
+    [Fact]
     public void a_failure_still_there_after_the_window_is_logged_with_when_it_started()
     {
         var utc = new DateTime(2026, 12, 2, 8, 44, 30, DateTimeKind.Utc);
