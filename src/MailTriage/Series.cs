@@ -613,6 +613,9 @@ public static class SeriesCommands
         if (record.Str("step1") == "done" && record.Str("end_old_after") is { } endOld && s.Recurrence.Range is { Type: "endDate" } ended
             && ended.End is { } endDate && PyTime.Iso(endDate) == endOld)
         {
+            if (record.Str("options") == "unconfirmed" && record.Str("new_id") is { } madeId)
+                return FinishOptions(settings, graph, calendar, door, s, madeId, record!, key, CopyMode(settings, args, s, false), args.Flag("--yes"),
+                    host.Sleep, log, Out);
             UnconfirmedWrites.Clear(settings, key, "both steps went (the old series ends as planned)", log);
             Out($"An earlier run's change went: \"{s.Subject}\" now ends {Recurrence.Date(endDate)}, and the new series is {record.Str("new_id")}. Nothing to do.");
             return 0;
@@ -761,11 +764,13 @@ public static class SeriesCommands
                           + "Check Outlook." + (again ? "" : " Once you've checked, --again --yes sends it once more.");
         }
 
+        var copyMode = CopyMode(settings, args, s, plan.Whole);
         if (!args.Flag("--yes"))
         {
             if (earlierText is not null)
                 Out(earlierText);
-            foreach (var line in Preview(settings, graph, calendar, plan, people, rooms, note, args, step1Done, unchecked_))
+            var optionLines = OptionsPreview(graph, s, copyMode, step1Done && record.Str("options") == "done");
+            foreach (var line in Preview(settings, graph, calendar, plan, people, rooms, note, args, step1Done, unchecked_, optionLines))
                 Out(line);
             Out((step1Lost || wholePending) && !again ? "Nothing changed. --yes would skip it, as step 1 may have gone; once you've checked Outlook, --again --yes sends it."
                 : step2 == "unconfirmed" && !again ? "Nothing changed. Once you've checked Outlook, --again --yes ends the old series."
@@ -865,9 +870,17 @@ public static class SeriesCommands
         else
             Out($"1) New series already made ({newId}).");
 
-        // Step 2: the old series ended after its last kept occurrence.
+        // Between the steps (1.39.0): the old Teams meeting's options copied to the new one. Never in the way: whatever
+        // happens to it, step 2 goes ahead.
         if (!live)
             return 0;
+        if (copyMode == "on" && record.Str("options") != "done")
+        {
+            record["options"] = CopyOptions(settings, graph, calendar, door, s, newId!, plan.FirstStart, host.Sleep, log, Out);
+            UnconfirmedWrites.Put(settings, key, record);
+        }
+
+        // Step 2: the old series ended after its last kept occurrence.
         try
         {
             door.Calendar.PatchSeries(s.Id, new JsonObject { ["recurrence"] = plan.Ended.ToJson() });
@@ -892,7 +905,14 @@ public static class SeriesCommands
                 + "series and says; it's never sent blind.");
             return 1;
         }
-        UnconfirmedWrites.Clear(settings, key, "both steps done", log);
+        if (record.Str("options") == "unconfirmed")
+        {
+            record["step2"] = "done";
+            record.Remove("why");
+            UnconfirmedWrites.Put(settings, key, record);
+        }
+        else
+            UnconfirmedWrites.Clear(settings, key, "both steps done", log);
         var back = SeriesRead.Find(graph, calendar, s.Id).Series;
         Out($"2) Old series ended after {Date(plan.OldLast!.Value)}" + (people.Count > 0 ? $": {people.Count} {(people.Count == 1 ? "person gets" : "people get")} an update." : "."));
         if (back is not null)
@@ -906,6 +926,8 @@ public static class SeriesCommands
         Triage.RecordCalendarWrite(settings, "Series changed by hand", s.Subject, s.FirstStart, owner ?? "",
             $"old series ended after {Date(plan.OldLast!.Value)}" + (people.Count > 0 ? $"; {people.Count} told" : ""), "series-end", s.Id, undo);
         log($"series changed  {s.Subject}: {change}; old ended after {Date(plan.OldLast!.Value)} (new {newId})");
+        if (record.Str("options") == "unconfirmed")
+            Out("   Teams options: the copy's answer was lost. Run the same command again: it reads the new meeting and sends only what still differs.");
 
         if (args.Flag("--recancel"))
             return Recancel(settings, graph, calendar, door, plan, newId!, people.Count > 0, log, Out, Err);
@@ -1033,8 +1055,218 @@ public static class SeriesCommands
         return failed > 0 ? 1 : 0;
     }
 
+    // ---- the Teams meeting options (1.39.0) -----------------------------------------------------------------------------
+
+    /// <summary>How many times, and how far apart, a new series' online meeting is looked for: it may take a few seconds to
+    /// appear after the event is made.</summary>
+    internal const int FindTries = 5;
+    internal static readonly TimeSpan FindWait = TimeSpan.FromSeconds(3);
+
+    /// <summary>Whether this change copies the Teams meeting options: null when there's nothing to copy (not a Teams
+    /// meeting, or --whole, which keeps the same meeting); "off" ([series] copy_teams_options isn't on); "flag"
+    /// (--no-copy-options); "on".</summary>
+    private static string? CopyMode(Settings settings, Cli.Args args, SeriesView s, bool whole) =>
+        !s.Online || whole ? null : !settings.Series.CopyTeamsOptions ? "off" : args.Flag("--no-copy-options") ? "flag" : "on";
+
+    /// <summary>The preview's lines under Teams: the options start at the defaults (off), or what will be copied, read from
+    /// the old meeting now, so a missing permission shows before anything is written.</summary>
+    private static List<string> OptionsPreview(IGraph graph, SeriesView s, string? mode, bool copied)
+    {
+        const string Defaults = "Meeting options (lobby, recording, transcription) start at the defaults";
+        if (mode is "off")
+            return [$"{Defaults} (copy_teams_options is off): set them in Teams"];
+        if (mode is "flag")
+            return [$"{Defaults} (--no-copy-options): set them in Teams"];
+        if (mode is null)
+            return [];
+        if (copied)
+            return ["Meeting options: already copied to the new meeting"];
+        string CantCopy(string why) =>
+            $"Meeting options can't be copied ({why}): the change still goes ahead, and they'd start at the defaults, to set in Teams";
+        if (graph.Granted(TeamsOptions.Scopes) == false)
+            return [CantCopy("OnlineMeetings.ReadWrite isn't granted to this sign-in: `mail-triage sign-in`; your organisation may need to approve it")];
+        if (s.JoinUrl is null)
+            return [CantCopy("the old series has no Teams join link")];
+        JsonObject? old;
+        try
+        {
+            old = TeamsOptions.Find(graph, s.JoinUrl);
+        }
+        catch (Exception error) when (error is not WriteRefusedException)
+        {
+            return [CantCopy($"reading the old meeting: {TeamsOptions.Why(error)}")];
+        }
+        if (old is null)
+            return [CantCopy("the old meeting isn't found by its join link")];
+        var lines = new List<string> { "Meeting options copied from the old meeting after step 1 (only those the new one doesn't already have):" };
+        var listed = TeamsOptions.Listed(old, TeamsOptions.Copyable);
+        if (listed.Count == 0)
+            lines.Add("  none set");
+        // A few to a line, so the list reads in a console.
+        var line = "";
+        foreach (var item in listed)
+        {
+            if (line.Length > 0 && line.Length + item.Length > 100)
+            {
+                lines.Add("  " + line + ";");
+                line = "";
+            }
+            line = line.Length == 0 ? item : $"{line}; {item}";
+        }
+        if (line.Length > 0)
+            lines.Add("  " + line);
+        if (TeamsOptions.ByHand(old, null) is { Count: > 0 } byHand)
+            lines.Add($"Not copyable (Graph can't set them): {string.Join("; ", byHand)}: set them in Teams if they matter");
+        return lines;
+    }
+
+    /// <summary>The copy, between step 1 and step 2: the old meeting and the new one read (by their join links; the new one
+    /// looked for a few times, as it may take a moment to appear), then one PATCH of only the options that differ. Returns
+    /// the record's state: "done", "failed: why" (it printed what to set by hand) or "unconfirmed" (the answer was lost:
+    /// the same command reads the new meeting again and sends only what still differs). Never throws but for a bug.</summary>
+    private static string CopyOptions(Settings settings, IGraph graph, Calendar calendar, WriteDoor door, SeriesView s, string newId, DateTime start,
+        Action<TimeSpan> sleep, Action<string> log, Action<string> Out)
+    {
+        JsonObject? old = null, now = null;
+        string Failed(string why)
+        {
+            var where = now?.Str("meetingOptionsWebUrl") is { Length: > 0 } url ? $": {url}" : "";
+            Out($"   Teams options NOT copied ({why}). The series change goes ahead: set them by hand in the new meeting's Meeting options in Teams{where}"
+                + (old is null ? ", as the old meeting has them." : ":"));
+            if (old is not null)
+                foreach (var line in TeamsOptions.Listed(old, TeamsOptions.Copyable).Concat(TeamsOptions.ByHand(old, null)))
+                    Out($"     {line}");
+            log($"series-change: Teams options not copied to {newId}: {why}");
+            return PyStr.Head($"failed: {why}", 300);
+        }
+        if (graph.Granted(TeamsOptions.Scopes) == false)
+            return Failed("OnlineMeetings.ReadWrite isn't granted to this sign-in");
+        if (s.JoinUrl is null)
+            return Failed("the old series has no Teams join link");
+        try
+        {
+            old = TeamsOptions.Find(graph, s.JoinUrl);
+        }
+        catch (Exception error) when (error is not WriteRefusedException)
+        {
+            return Failed($"reading the old meeting: {TeamsOptions.Why(error)}");
+        }
+        if (old is null)
+            return Failed("the old meeting isn't found by its join link");
+        string? join;
+        try
+        {
+            join = SendInvites.JoinUrl(Holds.ReadUntil(() => calendar.InviteEvent(newId), e => SendInvites.JoinUrl(e) is not null, sleep));
+            if (join is not null)
+                for (var n = 1; (now = TeamsOptions.Find(graph, join)) is null && n < FindTries; n++)
+                    sleep(FindWait);
+        }
+        catch (Exception error) when (error is not WriteRefusedException)
+        {
+            return Failed($"reading the new meeting: {TeamsOptions.Why(error)}");
+        }
+        if (join is null)
+            return Failed("the new series has no Teams join link yet");
+        if (now?.Str("id") is not { } meetingId)
+            return Failed("the new meeting isn't found by its join link yet");
+        var patch = TeamsOptions.Differences(old, now);
+        var byHand = TeamsOptions.ByHand(old, now);
+        void ByHandLine()
+        {
+            if (byHand.Count > 0)
+                Out($"   Not copyable (Graph can't set them): {string.Join("; ", byHand)}: set them in Teams if they matter");
+        }
+        if (patch.Count == 0)
+        {
+            Out("   Teams options: the new meeting already has the old one's (nothing to copy).");
+            ByHandLine();
+            return "done";
+        }
+        try
+        {
+            door.Calendar.PatchMeetingOptions(meetingId, patch);
+        }
+        catch (M365Graph.GraphRequestException error) when ((int)error.Status is >= 400 and < 500)
+        {
+            return Failed($"Microsoft refused them: {TeamsOptions.Why(error)}");
+        }
+        catch (Exception error) when (error is InvalidOperationException or M365Graph.SignInNeededException)
+        {
+            return Failed(TeamsOptions.Why(error));
+        }
+        catch (Exception error) when (error is not WriteRefusedException)
+        {
+            log($"series-change: Teams options copy to {newId} may have gone (answer lost): {error.GetType().Name}: {error.Message}");
+            Out("   Teams options: MAY HAVE GONE (the answer was lost); nothing more is sent now. The series change goes ahead.");
+            return "unconfirmed";
+        }
+        var words = TeamsOptions.Listed(patch, TeamsOptions.Copyable);
+        Out($"   Teams options copied from the old meeting: {string.Join("; ", words)}");
+        ByHandLine();
+        Triage.RecordCalendarWrite(settings, "Series changed by hand", s.Subject, start, settings.Email ?? "",
+            $"Teams meeting options copied to the new series: {string.Join("; ", words)}", "series-change", newId);
+        log($"series-change: Teams options copied to {newId}: {string.Join(", ", patch.Select(kv => kv.Key))}");
+        return "done";
+    }
+
+    /// <summary>Both steps went, but the options copy's answer was lost: the new meeting is read again and only what still
+    /// differs is sent (with --yes; without, what would be). The record goes once it's settled.</summary>
+    private static int FinishOptions(Settings settings, IGraph graph, Calendar calendar, WriteDoor door, SeriesView s, string newId, JsonObject record,
+        string key, string? mode, bool yes, Action<TimeSpan> sleep, Action<string> log, Action<string> Out)
+    {
+        Out($"An earlier run's change went: \"{s.Subject}\" ends as planned, and the new series is {newId}. The Teams options copy's answer was lost.");
+        if (mode != "on")
+        {
+            UnconfirmedWrites.Clear(settings, key, "both steps went; the options copy left unchecked", log);
+            Out($"Not checked ({(mode == "flag" ? "--no-copy-options" : "copy_teams_options is off")}): look at the new meeting's options in Teams.");
+            return 0;
+        }
+        if (!yes)
+        {
+            try
+            {
+                var old = s.JoinUrl is null ? null : TeamsOptions.Find(graph, s.JoinUrl);
+                var join = SendInvites.JoinUrl(calendar.InviteEvent(newId));
+                var now = join is null ? null : TeamsOptions.Find(graph, join);
+                if (old is not null && now is not null)
+                {
+                    var patch = TeamsOptions.Differences(old, now);
+                    if (patch.Count == 0)
+                    {
+                        UnconfirmedWrites.Clear(settings, key, "both steps went; the options copy landed", log);
+                        Out("It landed: the new meeting has the old one's options. Nothing to do.");
+                        return 0;
+                    }
+                    Out($"Still different: {string.Join("; ", TeamsOptions.Listed(patch, TeamsOptions.Copyable))}.");
+                    Out("Nothing changed. Run again with --yes to send only those.");
+                    return 0;
+                }
+            }
+            catch (Exception error) when (error is not WriteRefusedException)
+            {
+                Out($"(couldn't read the meetings: {TeamsOptions.Why(error)})");
+            }
+            Out("Nothing changed. Run again with --yes to read the new meeting and send only what still differs.");
+            return 0;
+        }
+        if (door.Mode != WriteMode.Live)
+        {
+            Out("A journal run settles nothing: run it without --writes journal.");
+            return 0;
+        }
+        var state = CopyOptions(settings, graph, calendar, door, s, newId, s.FirstStart, sleep, log, Out);
+        if (state == "unconfirmed")
+        {
+            record["options"] = state;
+            UnconfirmedWrites.Put(settings, key, record);
+            return 1;
+        }
+        UnconfirmedWrites.Clear(settings, key, $"both steps went; the options copy settled ({state})", log);
+        return 0;
+    }
+
     private static List<string> Preview(Settings settings, IGraph graph, Calendar calendar, SeriesPlan p, List<JsonObject> people, List<HoldRoom> rooms, string note,
-        Cli.Args args, bool step1Done, List<string> unchecked_)
+        Cli.Args args, bool step1Done, List<string> unchecked_, List<string> optionLines)
     {
         var s = p.Old;
         var names = people.Count == 0 ? "no one else" : string.Join(", ", people.Select(a => a.Get("emailAddress").Str("name") is { Length: > 0 } n ? n : InviteTriage.Address(a)));
@@ -1077,7 +1309,8 @@ public static class SeriesCommands
             if (s.Online)
             {
                 Field("Teams", "a NEW Teams meeting: new join link and meeting chat; the old chat keeps its history.");
-                More("Meeting options (lobby, recording, transcription) start at the defaults");
+                foreach (var line in optionLines)
+                    More(line);
             }
         }
         Field("Room", rooms.Count == 0 ? (s.Rooms.Count > 0 ? "none (--no-room: the old series' room isn't booked)" : "none")

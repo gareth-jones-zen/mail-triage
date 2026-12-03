@@ -382,6 +382,15 @@ public sealed class NoteRule
         && (Sender is null || PyRegex.IsMatch(Sender, $"{sender.Name} {sender.Address}", true));
 }
 
+/// <summary>[series] (1.39.0): how `series-change` treats a series. copy_teams_options (default false): a split that makes a
+/// new Teams meeting copies the old one's meeting options to it (OnlineMeetings.ReadWrite, which `sign-in` then asks for).</summary>
+public sealed class SeriesSettings
+{
+    public static readonly string[] Keys = ["copy_teams_options"];
+
+    public bool CopyTeamsOptions { get; set; }
+}
+
 /// <summary>[send_draft] (1.36.0): what `send-draft` counts as outside, flags and refuses, and how far back `drafts` lists.
 /// All optional; read strictly.</summary>
 public sealed class SendDraftSettings
@@ -485,6 +494,9 @@ public sealed class Settings
     /// addresses (never the body); a sent entry is kept KeepDays, the others until settled.</summary>
     public string SentDraftsFile { get; init; } = System.IO.Path.Combine(Local, "sent-drafts.json");
 
+    /// <summary>[series] (1.39.0). Never null.</summary>
+    public SeriesSettings Series { get; set; } = new();
+
     /// <summary>[send_draft] (1.36.0). Never null.</summary>
     public SendDraftSettings SendDraft { get; set; } = new();
 
@@ -587,7 +599,7 @@ public sealed class Settings
         "invite_rule", "movable_block", "one_to_ones", "one_to_one", "groups", "double_bookings", "double_booking_rule", "schedule", "leave",
         "calendar_months_ahead", "sent", "sent_file", "hold", "sent_invites_file", "unconfirmed_file", "catch_ups", "catch_up_skip", "catch_up",
         "notes", "note_rule", "notes_file", "kept_file", "journal_file", "sent_drafts_file", "send_draft",
-        "settle_minutes",
+        "settle_minutes", "series",
     ];
 
     /// <summary>~ and %VARIABLES% expanded, with the variables given (the base's [paths], then the environment).</summary>
@@ -1057,6 +1069,7 @@ public sealed class Settings
         ReadDoubleBookings(raw, full, settings);
         ReadNotes(raw, full, settings);
         ReadSendDraft(raw, full, settings);
+        ReadSeries(raw, full, settings);
         if (settings.Folders.Count == 0 && settings.Invites is null)
             throw new SettingsException($"{full} names no [[folder]] to triage, and no [invites].");
         return settings;
@@ -1425,6 +1438,23 @@ public sealed class Settings
             });
         }
         settings.Notes = config;
+    }
+
+    /// <summary>[series] (1.39.0), read strictly: an unknown key, or copy_teams_options that isn't true or false, is an error.</summary>
+    private static void ReadSeries(TomlTable raw, string full, Settings settings)
+    {
+        var config = new SeriesSettings();
+        if (raw.Get("series") is { } sectionValue)
+        {
+            var section = sectionValue as TomlTable ?? throw new SettingsException($"[series] in {full} should be a table.");
+            foreach (var key in section.Keys)
+                if (!SeriesSettings.Keys.Contains(key))
+                    throw new SettingsException($"[series] in {full} has {Py.ReprString(key)}: it takes {string.Join(", ", SeriesSettings.Keys)}.");
+            if (section.Get("copy_teams_options") is { } copy)
+                config.CopyTeamsOptions = copy is bool on ? on
+                    : throw new SettingsException($"copy_teams_options in [series] in {full} should be true or false.");
+        }
+        settings.Series = config;
     }
 
     /// <summary>[send_draft] (1.36.0), read strictly: an unknown key, a bad pattern, a domain that isn't one, or

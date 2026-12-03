@@ -1001,7 +1001,7 @@ mail-triage series-end <event id> --after DATE | --no-end [--again] [--yes]
 mail-triage series-change <event id> [--from DATE] [--day DAY[,DAY]] [--start HH:MM] [--end HH:MM | --minutes N]
     [--every N | --weekly | --fortnightly] [--until DATE | --count N] [--end-old-after DATE]
     [--note TEXT | --note-file FILE] [--body-file FILE] [--room ROOM | --no-room] [--check N] [--recancel]
-    [--whole] [--again] [--yes]
+    [--no-copy-options] [--whole] [--again] [--yes]
 ```
 
 `move` changes one occurrence; these change **a series**. Any id of it works: the series itself, an occurrence or an
@@ -1035,7 +1035,7 @@ calendar on or before it). Only a weekly pattern is changed here.
   reminder, show-as, sensitivity, responses and new-time proposals, and the description **with its Teams join block
   taken out**; if the block isn't recognised it refuses and asks for `--body-file FILE` (the whole new description, plain
   text), so an old link never travels. **A Teams series gets a new Teams meeting** (a new join link and meeting chat;
-  meeting options start at the defaults). `--note TEXT` (or `--note-file`) goes at the top of the new invitation.
+  its meeting options start at the defaults unless `[series] copy_teams_options` is on: below). `--note TEXT` (or `--note-file`) goes at the top of the new invitation.
 - **The preview** (always first; nothing is written without `--yes`) shows Now and Becomes, the two writes and who
   gets what, what's **kept** and what's **lost** (moved and cancelled dates after the cut; a cancelled one is
   cancelled again on the new series only with `--recancel`), Teams, the room and the note, then checks the next
@@ -1049,6 +1049,42 @@ calendar on or before it). Only a weekly pattern is changed here.
   with history it's refused (a split keeps the past as it was). A time or pattern change resets every exception: a
   moved date goes back to the pattern and **a cancelled one comes back** (checked in Exchange, 3 Dec 2026); the preview
   lists them as "Reset".
+
+### Copying the Teams meeting options: `[series] copy_teams_options` (1.39.0)
+
+```toml
+[series]
+copy_teams_options = false   # the default; true copies the old Teams meeting's options to the new one
+```
+
+Lobby, presenters, recording and the rest live on the Teams meeting, not the calendar event, so a split's new meeting
+starts at your organisation's defaults. With `copy_teams_options = true`, a `series-change` that makes a new Teams meeting
+copies the old one's options to it. **It needs OnlineMeetings.ReadWrite** (delegated), which many organisations have an
+admin approve: `sign-in` asks for it only while the setting is on, and says whether it was granted. `--no-copy-options`
+skips it for one run. Off (the default), nothing reads or writes a Teams meeting, and the preview says "Meeting options
+... start at the defaults (copy_teams_options is off): set them in Teams".
+
+- **The preview** reads the old meeting (`GET /me/onlineMeetings?$filter=JoinWebUrl eq '<its join link, URL-encoded>'`)
+  and lists what will be copied, so a missing permission shows before anything is written.
+- **The copy is a step between the two writes**: once the new series is made, its meeting is found the same way (looked
+  for a few times over about 12 seconds, as it can take a moment to appear) and one `PATCH /me/onlineMeetings/{id}` sends
+  **only the options that differ**: `allowedPresenters`, `lobbyBypassSettings`, `allowedLobbyAdmitters`,
+  `allowMeetingChat`, `allowTeamworkReactions`, `allowAttendeeToEnableCamera`, `allowAttendeeToEnableMic`,
+  `isEntryExitAnnounced`, `allowRecording`, `allowTranscription`, `recordAutomatically`,
+  `allowCopyingAndSharingMeetingContent`, `allowLiveShare`, `allowBreakoutRooms`, `allowPowerPointSharing`,
+  `allowWhiteboard`, `watermarkProtection` (all in Graph v1.0's onlineMeeting update, checked 3 Dec 2026). It tells no one.
+- **Not copied, and listed to set by hand:** `shareMeetingChatHistoryDefault` and `allowParticipantsToChangeName` (Graph
+  reads them but its update doesn't take them), and presenters set to specific people (`roleIsPresenter`: Graph takes it
+  only with every attendee's role in the same change, which would rewrite the meeting's people).
+- **It never stops the series change.** No permission (403), the meeting not found, or Graph refusing the change: it
+  prints "Teams options NOT copied (why)", the new meeting's Meeting options link and the old meeting's values to set by
+  hand, and step 2 goes ahead. **A lost answer** is recorded (`options: unconfirmed` in the change's record, kept after
+  step 2): the same command reads the new meeting again, says what still differs, and with `--yes` sends only that (the
+  PATCH sets fixed values, so nothing is sent blind).
+- `--whole` keeps the same Teams meeting, so there's nothing to copy; `send-invite --repeat` makes a new meeting from
+  nothing and copies nothing.
+- **Not yet checked against a real tenant:** whether Graph lets a calendar-made meeting's options be read and changed
+  this way, and whether Teams' "record and transcribe automatically" is `recordAutomatically` alone.
 
 ### Never resent blind
 

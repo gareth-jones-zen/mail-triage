@@ -64,6 +64,11 @@ public interface ICalendarWriter
     /// <summary>Change one of your series (1.38.0): the recurrence alone (`series-end`, a split's second step), or start, end
     /// and recurrence together (`series-change --whole`). Nothing else is sent. Sent once, never resent.</summary>
     void PatchSeries(string eventId, JsonObject patch);
+
+    /// <summary>Set a Teams meeting's options (1.39.0: `series-change` copying the old meeting's to the new one's): PATCH
+    /// /me/onlineMeetings/{id} with only the options TeamsOptions copies (OnlineMeetings.ReadWrite). It tells no one.
+    /// Sent once, never resent (IGraph.RequestOnce).</summary>
+    void PatchMeetingOptions(string meetingId, JsonObject options);
 }
 
 /// <summary>How a run may write: Live sends; Journal records what it would send and sends nothing; Refuse throws.
@@ -253,5 +258,15 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
         if (patch["recurrence"] is not JsonObject)
             throw new InvalidOperationException("Refusing a series change without its recurrence.");
         sendOnce(new WriteCall("PATCH", $"/me/events/{eventId}", patch), CalendarScopes, null);
+    }
+
+    public void PatchMeetingOptions(string meetingId, JsonObject options)
+    {
+        if (options.Count == 0)
+            throw new InvalidOperationException("Refusing a meeting-options change with nothing in it.");
+        foreach (var (key, _) in options)
+            if (!TeamsOptions.IsCopyable(key))
+                throw new InvalidOperationException($"Refusing to change {key} on a Teams meeting: only its meeting options are changed here.");
+        sendOnce(new WriteCall("PATCH", $"/me/onlineMeetings/{meetingId}", options), TeamsOptions.Scopes, null);
     }
 }

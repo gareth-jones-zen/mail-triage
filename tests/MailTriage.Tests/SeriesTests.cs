@@ -85,6 +85,24 @@ public sealed class SeriesTests : IDisposable
         public string? Found { get; set; }
         public Dictionary<string, bool> Directory { get; } = new() { ["dan@example.com"] = true };
 
+        /// <summary>The online meetings (1.39.0), by join link: the old series' with its options set, the new one's at the
+        /// defaults (as a new Teams meeting is).</summary>
+        public Dictionary<string, JsonObject> Meetings { get; } = new()
+        {
+            [OldJoin] = Options("om-old", OldJoin, presenters: "organizer", lobby: "organizer", recordAuto: true, history: "all"),
+            [NewJoin] = Options("om-new", NewJoin, presenters: "everyone", lobby: "organization", recordAuto: false, history: "none"),
+        };
+
+        /// <summary>Thrown on reading an online meeting (a 403 when the permission isn't granted).</summary>
+        public Exception? MeetingsRefused { get; set; }
+
+        /// <summary>How many reads find nothing for the new meeting before it appears.</summary>
+        public int NewMeetingHidden { get; set; }
+
+        /// <summary>Thrown on a meeting-options PATCH; with MeetingPatchLands, after the options were set (an answer lost).</summary>
+        public Exception? MeetingPatchFails { get; set; }
+        public bool MeetingPatchLands { get; set; }
+
         public IEnumerable<JsonObject> Writes => Calls.Where(c => c.Method != "GET" && !c.Url.Contains("getSchedule")).Select(c => (JsonObject)c.Body!);
 
         private static Dictionary<string, string> Query(string url) =>
@@ -143,6 +161,28 @@ public sealed class SeriesTests : IDisposable
                 return Directory.TryGetValue(address, out var enabled) ? new JsonObject { ["displayName"] = address, ["accountEnabled"] = enabled }
                     : throw new GraphRequestException(HttpStatusCode.NotFound, method, url, "not found");
             }
+            if (url.StartsWith("/me/onlineMeetings", StringComparison.Ordinal))
+            {
+                if (method == "GET")
+                {
+                    if (MeetingsRefused is { } refused)
+                        throw refused;
+                    var filter = Uri.UnescapeDataString(url[(url.IndexOf("$filter=", StringComparison.Ordinal) + "$filter=".Length)..]);
+                    Assert.StartsWith("JoinWebUrl eq '", filter);
+                    var join = filter["JoinWebUrl eq '".Length..^1];
+                    if (join == NewJoin && NewMeetingHidden-- > 0)
+                        return new JsonObject { ["value"] = new JsonArray() };
+                    return new JsonObject { ["value"] = Meetings.TryGetValue(join, out var m) ? new JsonArray(m.DeepClone()) : new JsonArray() };
+                }
+                var meeting = Meetings.Values.Single(m => url == $"/me/onlineMeetings/{m.Str("id")}");
+                if (MeetingPatchFails is { } fails && !MeetingPatchLands)
+                    throw fails;
+                foreach (var (k, v) in (JsonObject)body!)
+                    meeting[k] = v!.DeepClone();
+                if (MeetingPatchFails is { } lost)
+                    throw lost;
+                return (JsonObject)meeting.DeepClone();
+            }
             var id = url.StartsWith("/me/events/", StringComparison.Ordinal) ? url["/me/events/".Length..].Split('?', '/')[0] : "";
             if (method == "POST" && url == "/me/events")
             {
@@ -171,7 +211,7 @@ public sealed class SeriesTests : IDisposable
                 back["type"] = "seriesMaster";
                 back["isOrganizer"] = true;
                 if (back.Truthy("isOnlineMeeting"))
-                    back["onlineMeeting"] = new JsonObject { ["joinUrl"] = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_new" };
+                    back["onlineMeeting"] = new JsonObject { ["joinUrl"] = NewJoin };
                 return back;
             }
             if (id.StartsWith("occ-", StringComparison.Ordinal))
@@ -183,6 +223,29 @@ public sealed class SeriesTests : IDisposable
             throw new GraphRequestException(HttpStatusCode.NotFound, method, url, "not found");
         }
     }
+
+    private const string OldJoin = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d";
+    private const string NewJoin = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_new";
+
+    private static JsonObject Options(string id, string join, string presenters, string lobby, bool recordAuto, string history) => new()
+    {
+        ["id"] = id, ["joinWebUrl"] = join, ["meetingOptionsWebUrl"] = $"https://teams.microsoft.com/meetingOptions/?id={id}",
+        ["allowedPresenters"] = presenters,
+        ["lobbyBypassSettings"] = new JsonObject { ["scope"] = lobby, ["isDialInBypassEnabled"] = false },
+        ["allowedLobbyAdmitters"] = "organizerAndCoOrganizersAndPresenters", ["allowMeetingChat"] = "enabled", ["allowTeamworkReactions"] = true,
+        ["allowAttendeeToEnableCamera"] = true, ["allowAttendeeToEnableMic"] = true, ["isEntryExitAnnounced"] = false,
+        ["allowRecording"] = true, ["allowTranscription"] = true, ["recordAutomatically"] = recordAuto,
+        ["allowCopyingAndSharingMeetingContent"] = true, ["allowLiveShare"] = "enabled", ["allowBreakoutRooms"] = true,
+        ["allowPowerPointSharing"] = true, ["allowWhiteboard"] = true,
+        ["watermarkProtection"] = new JsonObject { ["isEnabledForContentSharing"] = false, ["isEnabledForVideo"] = false },
+        ["shareMeetingChatHistoryDefault"] = history, ["allowParticipantsToChangeName"] = false,
+    };
+
+    /// <summary>The settings with [series] copy_teams_options on.</summary>
+    private void CopyOn() => dir.Settings("sent_invites_file = \"sent-invites.json\"\n" + Make.InviteSettings + Rooms + "\n\n[series]\ncopy_teams_options = true\n");
+
+    private static List<(string Method, string Url, JsonNode? Body)> MeetingCalls(Graph graph) =>
+        graph.Calls.Where(c => c.Url.StartsWith("/me/onlineMeetings", StringComparison.Ordinal)).ToList();
 
     private (int Code, string Out) Run(Graph graph, params string[] args)
     {
@@ -505,6 +568,202 @@ public sealed class SeriesTests : IDisposable
         var (code, _) = Run(graph, ["--writes", "journal", .. ToFridays, "--yes"]);
         Assert.Equal(0, code);
         Assert.Empty(graph.Writes);
+    }
+
+    // ---- the Teams meeting options (1.39.0) ---------------------------------------------------------------------------------
+
+    [Fact]
+    public void with_copy_teams_options_on_the_preview_lists_them_and_yes_copies_only_the_differences_between_the_steps()
+    {
+        CopyOn();
+        var graph = new Graph { NewMeetingHidden = 2 };   // the new meeting takes a moment to appear
+        var (preview, previewOut) = Run(graph, ToFridays);
+        Assert.Equal(0, preview);
+        Assert.Contains("Meeting options copied from the old meeting after step 1", previewOut);
+        Assert.Contains("who can present: organizer", previewOut);
+        Assert.Contains("record automatically: on", previewOut);
+        Assert.Contains("Not copyable (Graph can't set them): chat history shared with people added later: all", previewOut);
+        Assert.DoesNotContain("start at the defaults", previewOut);
+        Assert.Empty(graph.Writes);
+
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        var writes = graph.Calls.Where(c => c.Method is "POST" or "PATCH" && !c.Url.Contains("getSchedule")).Select(c => (c.Method, c.Url)).ToList();
+        Assert.Equal([("POST", "/me/events"), ("PATCH", "/me/onlineMeetings/om-new"), ("PATCH", "/me/events/m-1")], writes);
+        // Only what differs: presenters, the lobby and recording automatically; nothing the new meeting already has.
+        var patch = (JsonObject)graph.Calls.Single(c => c.Url == "/me/onlineMeetings/om-new").Body!;
+        Assert.Equal(["allowedPresenters", "lobbyBypassSettings", "recordAutomatically"], patch.Select(kv => kv.Key));
+        Assert.Equal("organizer", patch.Str("allowedPresenters"));
+        Assert.Equal("organizer", patch.Get("lobbyBypassSettings").Str("scope"));
+        Assert.True(patch["recordAutomatically"]!.GetValue<bool>());
+        // Found by its join link, URL-encoded inside the quotes, after two reads that found nothing.
+        Assert.Equal(3, graph.Calls.Count(c => c.Method == "GET" && c.Url.StartsWith("/me/onlineMeetings?$filter=", StringComparison.Ordinal)
+            && c.Url.Contains("meeting_new", StringComparison.Ordinal) && !c.Url.Contains(' ', StringComparison.Ordinal)));
+        Assert.Contains("Teams options copied from the old meeting: who can present: organizer; who bypasses the lobby: scope organizer, dial-in bypass off; record automatically: on", output);
+        Assert.Contains("Not copyable (Graph can't set them): chat history shared with people added later: all", output);
+        Assert.Contains("2) Old series ended after", output);
+        Assert.Null(Record());
+        Assert.Contains("Teams meeting options copied", File.ReadAllText(Loaded.DeletedFile));    }
+
+    [Fact]
+    public void a_new_meeting_that_already_has_the_options_gets_no_patch()
+    {
+        CopyOn();
+        var graph = new Graph();
+        foreach (var key in new[] { "allowedPresenters", "lobbyBypassSettings", "recordAutomatically", "shareMeetingChatHistoryDefault" })
+            graph.Meetings[NewJoin][key] = graph.Meetings[OldJoin][key]!.DeepClone();
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        Assert.DoesNotContain(graph.Calls, c => c.Method == "PATCH" && c.Url.StartsWith("/me/onlineMeetings", StringComparison.Ordinal));
+        Assert.Contains("the new meeting already has the old one's (nothing to copy)", output);
+        Assert.DoesNotContain("Not copyable", output);
+        Assert.Null(Record());
+    }
+
+    [Fact]
+    public void a_refused_permission_still_makes_the_change_and_says_what_to_set_by_hand()
+    {
+        CopyOn();
+        var graph = new Graph { MeetingsRefused = new GraphRequestException(HttpStatusCode.Forbidden, "GET", "/me/onlineMeetings", "Forbidden") };
+        var (preview, previewOut) = Run(graph, ToFridays);
+        Assert.Equal(0, preview);
+        Assert.Contains("Meeting options can't be copied (reading the old meeting: 403", previewOut);
+        Assert.Contains("the change still goes ahead", previewOut);
+
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        Assert.Contains("Teams options NOT copied (reading the old meeting: 403", output);
+        Assert.Contains("set them by hand", output);
+        Assert.Contains("2) Old series ended after", output);
+        Assert.Single(graph.Calls, c => c.Method == "POST" && c.Url == "/me/events");
+        Assert.Single(graph.Calls, c => c.Method == "PATCH" && c.Url == "/me/events/m-1");
+        Assert.DoesNotContain(graph.Calls, c => c.Method == "PATCH" && c.Url.StartsWith("/me/onlineMeetings", StringComparison.Ordinal));
+        Assert.Null(Record());
+    }
+
+    [Fact]
+    public void a_refused_options_patch_lists_the_old_meetings_options_to_set_by_hand()
+    {
+        CopyOn();
+        var graph = new Graph { MeetingPatchFails = new GraphRequestException(HttpStatusCode.Forbidden, "PATCH", "/me/onlineMeetings/om-new", "Forbidden") };
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);
+        Assert.Contains("Teams options NOT copied (Microsoft refused them: 403", output);
+        Assert.Contains("https://teams.microsoft.com/meetingOptions/?id=om-new", output);
+        Assert.Contains("     record automatically: on", output);
+        Assert.Contains("     chat history shared with people added later: all", output);
+        Assert.Single(graph.Calls, c => c.Method == "PATCH" && c.Url == "/me/events/m-1");
+        Assert.Null(Record());
+    }
+
+    [Fact]
+    public void with_the_setting_off_or_no_copy_options_or_whole_there_is_no_online_meetings_call()
+    {
+        var graph = new Graph();
+        var (preview, previewOut) = Run(graph, ToFridays);
+        Assert.Equal(0, preview);
+        Assert.Contains("Meeting options (lobby, recording, transcription) start at the defaults (copy_teams_options is off): set them in Teams", previewOut);
+        Assert.Equal(0, Run(graph, [.. ToFridays, "--yes"]).Code);
+        Assert.Empty(MeetingCalls(graph));
+
+        CopyOn();
+        var flagged = new Graph();
+        var (flag, flagOut) = Run(flagged, [.. ToFridays, "--no-copy-options"]);
+        Assert.Equal(0, flag);
+        Assert.Contains("start at the defaults (--no-copy-options): set them in Teams", flagOut);
+        Assert.Equal(0, Run(flagged, [.. ToFridays, "--no-copy-options", "--yes"]).Code);
+        Assert.Empty(MeetingCalls(flagged));
+
+        // --whole keeps the same Teams meeting: nothing to copy.
+        var whole = new Graph();
+        whole.Master["start"] = new JsonObject { ["dateTime"] = "2027-01-12T19:00:00.0000000", ["timeZone"] = "GMT Standard Time" };
+        whole.Master["end"] = new JsonObject { ["dateTime"] = "2027-01-12T19:30:00.0000000", ["timeZone"] = "GMT Standard Time" };
+        whole.Master["recurrence"] = Recurrence("weekly", 1, "tuesday", "2027-01-12");
+        whole.Cancelled.Clear();
+        whole.Moved.Clear();
+        Assert.Equal(0, Run(whole, "series-change", "m-1", "--whole", "--start", "19:30", "--end", "20:00", "--yes").Code);
+        Assert.Empty(MeetingCalls(whole));
+    }
+
+    [Fact]
+    public void a_lost_options_answer_is_settled_by_reading_the_new_meeting_and_sending_only_what_still_differs()
+    {
+        CopyOn();
+        var graph = new Graph { MeetingPatchFails = new GraphDeliveryUnknownException("PATCH", "/me/onlineMeetings/om-new", HttpStatusCode.GatewayTimeout, "lost") };
+        var (code, output) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, code);   // the series change itself went: step 2 isn't held up
+        Assert.Contains("Teams options: MAY HAVE GONE", output);
+        Assert.Contains("2) Old series ended after", output);
+        Assert.Contains("Run the same command again", output);
+        Assert.Equal("unconfirmed", Record().Str("options"));
+        Assert.Equal("done", Record().Str("step2"));
+        Assert.Single(graph.Calls, c => c.Method == "PATCH" && c.Url == "/me/onlineMeetings/om-new");
+
+        // The same command: both steps went; the new meeting is read again and what still differs is shown, not sent.
+        graph.MeetingPatchFails = null;
+        graph.Meetings[NewJoin]["recordAutomatically"] = true;   // say one of the three landed after all
+        var (preview, previewOut) = Run(graph, ToFridays);
+        Assert.Equal(0, preview);
+        Assert.Contains("The Teams options copy's answer was lost.", previewOut);
+        Assert.Contains("Still different: who can present: organizer; who bypasses the lobby: scope organizer, dial-in bypass off.", previewOut);
+        Assert.Single(graph.Calls, c => c.Method == "PATCH" && c.Url == "/me/onlineMeetings/om-new");
+
+        // --yes sends only those two, and the record goes.
+        var (again, againOut) = Run(graph, [.. ToFridays, "--yes"]);
+        Assert.Equal(0, again);
+        var patches = graph.Calls.Where(c => c.Method == "PATCH" && c.Url == "/me/onlineMeetings/om-new").ToList();
+        Assert.Equal(2, patches.Count);
+        Assert.Equal(["allowedPresenters", "lobbyBypassSettings"], ((JsonObject)patches[1].Body!).Select(kv => kv.Key));
+        Assert.Contains("Teams options copied from the old meeting", againOut);
+        Assert.Single(graph.Calls, c => c.Method == "POST" && c.Url == "/me/events");
+        Assert.Single(graph.Calls, c => c.Method == "PATCH" && c.Url == "/me/events/m-1");
+        Assert.Null(Record());
+    }
+
+    [Fact]
+    public void a_lost_options_answer_that_landed_is_cleared_without_sending()
+    {
+        CopyOn();
+        var graph = new Graph
+        {
+            MeetingPatchFails = new GraphDeliveryUnknownException("PATCH", "/me/onlineMeetings/om-new", HttpStatusCode.BadGateway, "lost"),
+            MeetingPatchLands = true,
+        };
+        Assert.Equal(0, Run(graph, [.. ToFridays, "--yes"]).Code);
+        Assert.Equal("unconfirmed", Record().Str("options"));
+        graph.MeetingPatchFails = null;
+        var (code, output) = Run(graph, ToFridays);
+        Assert.Equal(0, code);
+        Assert.Contains("It landed", output);
+        Assert.Null(Record());
+        Assert.Single(graph.Calls, c => c.Method == "PATCH" && c.Url == "/me/onlineMeetings/om-new");
+    }
+
+    [Fact]
+    public void the_series_setting_is_read_strictly_and_sign_in_asks_for_the_permission_only_when_it_is_on()
+    {
+        Assert.Empty(Cli.OptionalSignInScopes(Loaded));
+        Assert.False(Loaded.Series.CopyTeamsOptions);
+        CopyOn();
+        Assert.True(Loaded.Series.CopyTeamsOptions);
+        Assert.Equal(["OnlineMeetings.ReadWrite"], Cli.OptionalSignInScopes(Loaded).Single());
+        var bad = Assert.Throws<SettingsException>(() => dir.Settings(Make.InviteSettings + "\n[series]\ncopy_teams_option = true\n"));
+        Assert.Contains("it takes copy_teams_options", bad.Message);
+        Assert.Throws<SettingsException>(() => dir.Settings(Make.InviteSettings + "\n[series]\ncopy_teams_options = \"yes\"\n"));
+    }
+
+    [Fact]
+    public void the_door_patches_only_meeting_options()
+    {
+        var graph = new Graph();
+        var door = WriteDoor.For(WriteMode.Live, graph);
+        Assert.Throws<InvalidOperationException>(() => door.Calendar.PatchMeetingOptions("om-new", new JsonObject { ["subject"] = "renamed" }));
+        Assert.Throws<InvalidOperationException>(() => door.Calendar.PatchMeetingOptions("om-new", new JsonObject { ["participants"] = new JsonObject() }));
+        Assert.Throws<InvalidOperationException>(() => door.Calendar.PatchMeetingOptions("om-new", []));
+        Assert.Empty(graph.Writes);
+        var journal = WriteDoor.Journaling();
+        journal.Calendar.PatchMeetingOptions("om-new", new JsonObject { ["recordAutomatically"] = true });
+        Assert.Equal("""PATCH /me/onlineMeetings/om-new {"recordAutomatically": true}""", journal.Journal.Single().Text);
     }
 
     // ---- series-end ------------------------------------------------------------------------------------------------------

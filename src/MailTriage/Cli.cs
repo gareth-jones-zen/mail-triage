@@ -19,8 +19,23 @@ public sealed class CliHost
         (settings, interactive) => new M365GraphAdapter(M365GraphAdapter.Create(settings, interactive));
 
     /// <summary>How sign-in asks for a token interactively.</summary>
-    public Action<Settings> SignIn { get; init; } =
-        settings => M365GraphAdapter.Create(settings, true).TokenAsync(Mailbox.Scopes, true).GetAwaiter().GetResult();
+    public Action<Settings> SignIn { get; init; } = settings =>
+    {
+        var client = M365GraphAdapter.Create(settings, true);
+        client.TokenAsync(Mailbox.Scopes, true).GetAwaiter().GetResult();
+        // An optional permission (1.39.0) is asked for only while its feature is on; a refusal ("Approval required") doesn't
+        // fail the sign-in: the line after it says whether it's granted.
+        foreach (var scopes in Cli.OptionalSignInScopes(settings))
+        {
+            try
+            {
+                client.TokenAsync(scopes, true).GetAwaiter().GetResult();
+            }
+            catch (SignInNeededException)
+            {
+            }
+        }
+    };
 
     public Func<string, ITask> Tasks { get; init; } = Autostart.Create;
     public Action<string, IReadOnlyList<string>> Notify { get; init; } = Toast.Notify;
@@ -37,6 +52,11 @@ public sealed class UsageException(string message) : Exception(message);
 /// --writes live (the default) | journal | refuse, and --journal FILE (where journal mode records each write).</summary>
 public static class Cli
 {
+    /// <summary>The permissions `sign-in` asks for besides Mail.ReadWrite, each only while the feature that needs it is on
+    /// (1.39.0): OnlineMeetings.ReadWrite for [series] copy_teams_options.</summary>
+    public static IReadOnlyList<string[]> OptionalSignInScopes(Settings settings) =>
+        settings.Series.CopyTeamsOptions ? [TeamsOptions.Scopes] : [];
+
     /// <summary>From the build (Directory.Build.props, or the release's -p:Version from its tag).</summary>
     public static readonly string Version = System.Reflection.CustomAttributeExtensions
         .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(Cli).Assembly)?.InformationalVersion ?? "unknown";
@@ -106,13 +126,15 @@ public static class Cli
             mail-triage series-change <event id> [--from DATE] [--day DAY[,DAY]] [--start HH:MM] [--end HH:MM | --minutes N]
                 [--every N | --weekly | --fortnightly] [--until DATE | --count N] [--end-old-after DATE]
                 [--note TEXT | --note-file FILE] [--body-file FILE] [--room ROOM | --no-room] [--check N] [--recancel]
-                [--whole] [--again] [--yes]
+                [--no-copy-options] [--whole] [--again] [--yes]
                                             change one of your weekly series from a date: a NEW series from --from (default:
                                             the next date), then the old one ended before it (two writes, never resent blind);
                                             what's left out stays as it is; a new Teams meeting if it's online; the note goes
                                             at the top of the new invitation; the preview checks the next dates (yours, leave,
                                             the people's free/busy) and the other fortnight; --whole changes all of it, only
-                                            when nothing has happened yet; never a series you don't organise
+                                            when nothing has happened yet; never a series you don't organise; with [series]
+                                            copy_teams_options, the old Teams meeting's options are copied to the new one
+                                            (--no-copy-options: not this time)
             mail-triage respond <event id> accept|tentative|decline [--note TEXT] [--series] [--yes]
                                             answer a meeting you're invited to, whatever you said before (accepted,
                                             tentative or not yet); one occurrence unless --series; without --yes, shows
@@ -196,7 +218,7 @@ public static class Cli
             "--repeat", "--until", "--count", "--check"]),
         ["series"] = (["--json"], ["--find", "--days"]),
         ["series-end"] = (["--yes", "--again", "--no-end"], ["--after"]),
-        ["series-change"] = (["--yes", "--again", "--whole", "--no-room", "--recancel", "--weekly", "--fortnightly"],
+        ["series-change"] = (["--yes", "--again", "--whole", "--no-room", "--recancel", "--weekly", "--fortnightly", "--no-copy-options"],
             ["--from", "--day", "--start", "--end", "--minutes", "--every", "--until", "--count", "--note", "--note-file", "--body-file", "--room",
              "--check", "--end-old-after"]),
         ["respond"] = (["--yes", "--series", "--again"], ["--note"]),
@@ -480,6 +502,17 @@ public static class Cli
             {
                 host.SignIn(settings);
                 Print(host.Out, "Signed in.");
+                if (OptionalSignInScopes(settings).Count > 0)
+                {
+                    var granted = host.Graph(settings, false).Granted(TeamsOptions.Scopes);
+                    Print(host.Out, granted switch
+                    {
+                        true => "  OnlineMeetings.ReadWrite (copy_teams_options: copying Teams meeting options): granted",
+                        false => "  OnlineMeetings.ReadWrite (copy_teams_options: copying Teams meeting options): NOT granted. Your organisation "
+                                 + "may need to approve it; until then series-change says which options to set by hand.",
+                        null => "  OnlineMeetings.ReadWrite (copy_teams_options: copying Teams meeting options): asked for (can't tell whether it was granted)",
+                    });
+                }
                 return 0;
             }
             var graph = host.Graph(settings, scheduled ? false : null);
