@@ -343,6 +343,33 @@ mail-triage leave --decline                            # what declining them wou
     a refusal**: anything in your calendar that holds time (busy, out of office, tentative; your leave too) and you
     haven't declined. With `--yes` it moves once and, like the rest, never resends a move that may have gone: it's
     recorded, and the next `move` of it checks whether it landed (1.30.0; `--again` to send it after checking).
+  - **The other people at the new time (1.40.0).** Until 1.39.0 the preview checked only your calendar: on 3 Dec 2026
+    it said "Nothing else in your calendar then" for a 1:1 moved into the other person's busy time. Now it also reads
+    each person's free/busy (getSchedule; never you, never a room) and lists, per person, **their leave that day** (a
+    `[[one_to_one]]` report's from your `<Name> annual leave` entries, as the 1:1s read it; anyone else's from their own
+    calendar, as the catch-ups do) and **anything busy or out of office of theirs at the new time** (tentative and free
+    don't count, as for the double-booked rule; their copy of this meeting, where it is now, isn't a clash). A calendar
+    that can't be read is said to be. With any clash, yours or theirs, it suggests **the nearest time that week free for
+    everyone** (the 1:1s' slot finder: working hours, a quarter-hour apart, no one off that day, the nearest in time to
+    the one you asked for; on a tie, the later). **For a 1:1 or catch-up the automation looks after** it says *Your move
+    will stand: mail-triage won't move it; a clash or leave on that day will be raised for you to decide* (see
+    [Your own moves stand](#your-own-moves-stand-respect_owner_moves-1400)). Still a warning, never a refusal.
+
+    ```
+    Would move your meeting "Weekly 1-2-1 - Alex" (this occurrence only): Thu 03 Dec 16:00–16:25 -> Thu 03 Dec 14:00–14:25.
+      This person gets an update:
+        Pat Boss <pat@example.com>
+      Nothing else in your calendar then.
+      Warning: they're busy or off then:
+        Pat Boss: busy "Tasks / Actions" 14:00–14:30
+      Nearest time that week free for everyone: Thu 03 Dec 14:30–14:55.
+      Your move will stand: mail-triage won't move it; a clash or leave on that day will be raised for you to decide.
+    Nothing sent. Run again with --yes to move it.
+    ```
+
+    `move --yes` now takes the run lock (as `invite --yes` does), so a run never plans the occurrence from where it was
+    while it moves, and records the move as yours in `moves_file`. `invite ... --move` lists the same for each meeting of
+    yours it would move, and records each one it moves.
   - **`mail-triage leave --decline [--note TEXT] [--days N] [--yes]`** (1.29.0): for each meeting in your leave you
     haven't declined, its title and organiser, when it is and your answer so far, that **only that occurrence is
     declined, never the series** (as `leave --decline` always has: it declines each occurrence on its own), the note
@@ -1263,7 +1290,7 @@ own meetings rather than answering someone else's**, so it starts with `act = fa
 would do.
 
 ```
-mail-triage one-to-ones          # what a run would do in the next days_ahead days; changes nothing
+mail-triage one-to-ones          # what a run would do in the next days_ahead days (1.40.0: and what it holds as yours); changes nothing
   Wed 18 Nov 15:30–16:20  Sam Jones: CANCEL (Sam Jones is on leave Wed 18 Nov (Sam off 3 of 5 days that week)) note: "Cancelling as you're on leave - enjoy the time off"
   Wed 02 Dec 08:45–09:35  Sam Jones: MOVE to Tue 01 Dec 08:15–09:05 (Sam Jones is on leave Wed 02 Dec (Sam off 1 of 5 days that week))
   Wed 09 Dec 15:30–16:20  Sam Jones: ASK (you have a half day Wed 09 Dec and which half isn't known). Suggest: cancel it, or move it to ...
@@ -1292,6 +1319,9 @@ mail-triage deleted              # each one cancelled or moved (or, with act = f
 - **Only the occurrence, never the series**, and only meetings you organise with that report in them, matched by
   their exact subject. Anything `protected` is never one of these (your manager's 1:1, if you send it, is a
   [catch-up](#your-catch-ups-when-someones-on-leave-1260) instead).
+- **An occurrence you moved yourself stays where you put it** until it has happened (`respect_owner_moves`, 1.40.0, on
+  unless set): what would have moved or cancelled it is queued for you instead. See
+  [Your own moves stand](#your-own-moves-stand-respect_owner_moves-1400).
 - **`act = false`** records each "would be cancelled" or "would be moved" once, for `mail-triage deleted`, and
   changes nothing. **At most `max_actions` changes a run** (20). It's idempotent: a cancelled occurrence is
   gone, and a moved one no longer clashes with the leave.
@@ -1310,12 +1340,16 @@ act = false                       # true: cancel and move; false: only record wh
 # when_double_booked = "ignore"   # or "move", "ask" (1.26.0); with double_booked_note, double_booked_days = 7,
 #                                 # max_moves_per_occurrence = 2, double_booked_cancel_note (1.27.0)
 # cancel_if_within_working_days = 0   # 1.27.0: cancel instead of moving to within this many working days of the last one
+# respect_owner_moves = true      # 1.40.0: an occurrence you moved yourself is queued, never moved or cancelled on its own
 
 [[one_to_one]]
 name = "Sam Jones"                # as in your "Sam Jones annual leave" entries
 email = "sam@example.com"         # must be in the meeting
 # subject = "Weekly 1-2-1 - Sam"  # default: subject_format
 # cancel_if_within_working_days   # 1.27.0: this report's own; default [one_to_ones]'
+# respect_owner_moves             # 1.40.0: this report's own; default [one_to_ones]'
+
+# moves_file = "%EA_LOCAL%/mail-triage-moves.json"   (top level, 1.40.0; default: mail-triage-moves.json beside state_file)
 ```
 
 ## Your catch-ups, when someone's on leave (1.26.0)
@@ -1359,6 +1393,7 @@ act = true                        # false: only record what it would do
 # when_double_booked = "ignore"; double_booked_note = ""; double_booked_days = 7; max_moves_per_occurrence = 2
 # double_booked_cancel_note = "Cancelling this week as you've got a clash - we'll pick up next week"   # 1.27.0
 # cancel_if_within_working_days = 0   # 1.27.0; not taken from [one_to_ones]
+# respect_owner_moves = true      # 1.40.0; not taken from [one_to_ones]
 
 [[catch_up_skip]]                 # never a catch-up: subject (a pattern) and/or email; both must match if both given
 subject = '^Mentoring'
@@ -1376,7 +1411,8 @@ A `[[catch_up]]` matches a catch-up by `subject` (a pattern, case ignored, anywh
 other person's address); with both, both must match, and the first entry that matches wins. **It takes every setting
 `[catch_ups]` does except `max_actions` and `days_ahead`** (which are per run): `act`, `cancel_days`, `when_shorter`,
 `note`, `my_note`, `bank_holiday_note`, `when_double_booked`, `double_booked_note`, `double_booked_days`,
-`max_moves_per_occurrence`, and (1.27.0) `cancel_if_within_working_days` and `double_booked_cancel_note`.
+`max_moves_per_occurrence`, (1.27.0) `cancel_if_within_working_days` and `double_booked_cancel_note`, and (1.40.0)
+`respect_owner_moves`.
 
 **Precedence: the entry's own value, then `[catch_ups]`', then (for the notes only) `[one_to_ones]`', then the
 default.** So an entry that sets everything is configured completely separately: changing `[catch_ups]` or
@@ -1400,6 +1436,38 @@ table above decides.
   that it's queued instead.
 - **Too soon after the last one** (`cancel_if_within_working_days`, below): cancelled instead of moved, with
   `double_booked_cancel_note`.
+- **Never one you moved yourself** (1.40.0): an occurrence you moved (with `move`, `invite --move`, or in Outlook) isn't
+  moved again for a clash: it's queued for you, with the slot the rule would have used. On 3 Dec 2026 a 1:1 moved by hand
+  into the other person's busy time was moved again by the next run, two minutes later, and they were sent the update.
+  See below.
+
+### Your own moves stand: `respect_owner_moves` (1.40.0)
+
+**Once you've moved an occurrence yourself, the 1:1 and catch-up pass never moves or cancels it on its own, for any
+reason (a clash, their leave, yours, a bank holiday), until it has happened.** Where a rule would have changed it, the
+occurrence is queued for you instead (type `one-to-one`, rule `1:1 and a clash`, `catch-up and leave` and so on, as for
+`"ask"`), with the reason and, as the suggestion, what the rule would have done: *move it to Fri 04 Dec 08:00–08:25, or
+leave it where you put it*, or *cancel it (note: "..."), or leave it where you put it*. **Once for each reason**: a new
+clash or new leave queues it again; the same one doesn't. `mail-triage deleted` lists it as `1:1 left where you moved
+it: ...` or `catch-up left where you moved it: ...`; nothing was changed, so the activity journal has no line for it.
+`mail-triage one-to-ones` shows it as an ASK: *...; held: you moved it on Thu 03 Dec 12:52 (`mail-triage move`), so
+it's queued for you instead of moved (respect_owner_moves)*.
+
+- **What counts as your move.** `mail-triage move --yes` and `invite ... --move --yes` record it as they send it (a move
+  whose answer was lost too: it may have gone, and it was yours). **A move in Outlook** is noticed by the next run: the
+  occurrence's start isn't where the last run saw it, nor where mail-triage itself moved it, and it's one occurrence
+  moved on its own (Graph's `type` is `exception`) or a one-off. When it happened is Graph's `lastModifiedDateTime` when
+  that falls after the last run saw it, else the run's time. Not counted: a changed series (its occurrences move with
+  it and stay `occurrence`), mail-triage's own moves (the 1:1 and catch-up pass, a double-booking rule, a proposed time
+  accepted by rule), and an occurrence a run first sees already moved, as what moved it can't be told then. Why not
+  `lastModifiedDateTime` alone: an attendee's reply changes it too, so by itself it can't say the time was moved.
+- **Until it has happened**: the record goes once the occurrence is more than a day past. A later move of yours
+  replaces it.
+- **`moves_file`** (top level; default `mail-triage-moves.json` beside `state_file`): by occurrence id, where a run last
+  saw it, where mail-triage's runs moved it, and where and when you did. Runtime state.
+- **Precedence** as for `cancel_if_within_working_days`: a `[[one_to_one]]`'s own, then `[one_to_ones]`'; a
+  `[[catch_up]]`'s own, then `[catch_ups]`' (not `[one_to_ones]`'). **`respect_owner_moves = false`** acts as before.
+- The `[[double_booking_rule]]`s, which settle a clash in your own calendar, aren't changed by it.
 
 ### Too soon after the last one (1.27.0)
 

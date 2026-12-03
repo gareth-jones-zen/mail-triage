@@ -130,6 +130,8 @@ public static class Proposals
                     if (!dryRun)
                     {
                         unknown = Unconfirmed.Try(() => calendar.Move(plan!.Value.Id, plan.Value.Start, plan.Value.End));
+                        // 1.40.0: moved by rule, not by you (someone else's proposed time)
+                        MoveLedger.Update(settings, l => l.Automatic(plan!.Value.Id, plan.Value.Start, Clock.Now), log);
                         if (unknown is null)
                             mailbox.Delete(m.Req("id"));
                         else

@@ -877,6 +877,8 @@ public static class Triage
                         entry["item"] = item.Req("id");
                         entry["sent"] = J.Array(sent);
                         UnconfirmedWrites.Record(settings, w.Key, entry, lost, log);
+                        if (journal && w.MovedTo is { } lostTo)   // 1.40.0: it may have gone, and it was yours
+                            MoveLedger.Update(settings, l => l.Owner(w.EventId, lostTo, Clock.Now, "invite --move", w.Entry.StrOr("subject")), log);
                         say($"  Microsoft didn't confirm the {UnconfirmedWrites.Describe(entry)}, so it may have gone: check Outlook. It wasn't "
                             + "sent twice, nothing after it in this invite was sent, and the invite stays queued: the next `invite` of it checks "
                             + "whether it landed.");
@@ -887,6 +889,8 @@ public static class Triage
                         UnconfirmedWrites.Clear(settings, w.Key, "sent again with --again, and confirmed", log);
                     sent.Add(w.Sig);
                     w.Done(log);
+                    if (journal && w.MovedTo is { } to)   // 1.40.0: your move, so the 1:1 and catch-up pass leaves it there
+                        MoveLedger.Update(settings, l => l.Owner(w.EventId, to, Clock.Now, "invite --move", w.Entry.StrOr("subject")), log);
                 }
                 if (stopped is not null)
                 {
@@ -928,7 +932,11 @@ public static class Triage
     /// stopped part-way never resends what went), the event it changes, the record it leaves if its answer is lost, what
     /// would show it landed, the send, and its log line.</summary>
     internal sealed record InviteWrite(string Key, string Sig, string EventId, JsonObject Entry, Func<JsonObject?, JsonObject, bool> Landed,
-        Action Send, Action<Action<string>> Done);
+        Action Send, Action<Action<string>> Done)
+    {
+        /// <summary>A move of one of yours (--move): its new start, recorded as your own move (1.40.0).</summary>
+        public DateTime? MovedTo { get; init; }
+    }
 
     /// <summary>The writes for one invite, in order: each response, then each move of your own (--move).</summary>
     internal static List<InviteWrite> InviteWrites(AnswerPlan p, string action, ICalendar calendar)
@@ -956,7 +964,7 @@ public static class Triage
             {
                 var was = c.Req("start");
                 log($"moved  {c.Fmt("subject")}: {was[5..Math.Min(16, was.Length)]} -> {PyTime.Strftime(start, "%a %d %b %H:%M")}–{PyTime.Strftime(end, "%H:%M")}");
-            }));
+            }) { MovedTo = start });
         }
         return writes;
     }
@@ -1065,6 +1073,20 @@ public static class Triage
                            + (others is null ? "couldn't read who's invited."
                                : others.Count == 0 ? "no one else is invited, so no one is told."
                                : $"{(others.Count == 1 ? "1 person gets" : $"{others.Count} people get")} an update: {string.Join(", ", others.Select(CalendarWrites.Who))}."));
+                    if (e is not null && others!.Count > 0)
+                    {
+                        // 1.40.0: the other people at its new time, as `move` shows them
+                        try
+                        {
+                            foreach (var line in MoveCheck.Check(settings, calendar, e, PyTime.FromIso(c.Req("to")), PyTime.FromIso(c.Req("to_end")), Clock.Now, false)
+                                         .Lines("         ", others.Count))
+                                output(line);
+                        }
+                        catch (Exception error) when (error is not M365Graph.SignInNeededException)
+                        {
+                            output($"         (Couldn't read their free/busy, so their clashes aren't checked: {PyStr.Head(error.Message, 120)})");
+                        }
+                    }
                 }
             }
             if (p.Keep)

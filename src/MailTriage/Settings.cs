@@ -157,6 +157,9 @@ public sealed class OneToOne(string name, string email, string subject)
 
     /// <summary>cancel_if_within_working_days on this [[one_to_one]] (1.27.0); null: [one_to_ones]'.</summary>
     public long? CancelIfWithinWorkingDays { get; init; }
+
+    /// <summary>respect_owner_moves on this [[one_to_one]] (1.40.0); null: [one_to_ones]'.</summary>
+    public bool? RespectOwnerMoves { get; init; }
 }
 
 public sealed class OneToOnes
@@ -186,16 +189,23 @@ public sealed class OneToOnes
     /// <summary>cancel_if_within_working_days (1.27.0): 0, off.</summary>
     public long CancelIfWithinWorkingDays { get; set; }
 
+    /// <summary>respect_owner_moves (1.40.0): true unless set.</summary>
+    public bool RespectOwnerMoves { get; set; } = true;
+
     /// <summary>The 1:1s' handling, as one group.</summary>
     public LeaveHandling Handling => new()
     {
         Act = Act, CancelDays = CancelDays, WhenShorter = WhenShorter, TheirNote = ReportNote, MyNote = MyNote, BankHolidayNote = BankHolidayNote,
-        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays,
+        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays, RespectOwnerMoves = RespectOwnerMoves,
     };
 
-    /// <summary>One report's handling: the group's, with its [[one_to_one]]'s cancel_if_within_working_days if it sets one.</summary>
-    public LeaveHandling HandlingFor(OneToOne report) =>
-        report.CancelIfWithinWorkingDays is { } own ? Handling with { CancelIfWithinWorkingDays = own } : Handling;
+    /// <summary>One report's handling: the group's, with its [[one_to_one]]'s cancel_if_within_working_days and
+    /// respect_owner_moves where it sets them.</summary>
+    public LeaveHandling HandlingFor(OneToOne report) => Handling with
+    {
+        CancelIfWithinWorkingDays = report.CancelIfWithinWorkingDays ?? CancelIfWithinWorkingDays,
+        RespectOwnerMoves = report.RespectOwnerMoves ?? RespectOwnerMoves,
+    };
 }
 
 /// <summary>When the other person is double-booked at a 1:1 or catch-up you organise (1.26.0): something busy or out of
@@ -246,6 +256,12 @@ public sealed record LeaveHandling
 
     /// <summary>The most cancel_if_within_working_days can be: two working weeks (and so how far back a plan reads).</summary>
     public const long MaxWithinWorkingDays = 10;
+
+    /// <summary>respect_owner_moves (1.40.0): once you've moved an occurrence yourself (with `mail-triage move` or
+    /// `invite --move`, or in Outlook, as a run notices), the pass never moves or cancels it on its own, for any reason,
+    /// until it has happened: what would have changed it is queued for you instead, once for each new reason. On unless
+    /// set: a safety fix (3 Dec 2026: a 1:1 moved by hand into a clash was moved again two minutes later).</summary>
+    public bool RespectOwnerMoves { get; init; } = true;
 }
 
 /// <summary>A [[catch_up]] (1.26.0): one catch-up configured on its own, matched by subject (a pattern, case ignored,
@@ -257,7 +273,7 @@ public sealed class CatchUpEntry
     [
         "subject", "email", "why", "act", "cancel_days", "when_shorter", "note", "my_note", "bank_holiday_note",
         "when_double_booked", "double_booked_note", "double_booked_days", "max_moves_per_occurrence",
-        "cancel_if_within_working_days", "double_booked_cancel_note",
+        "cancel_if_within_working_days", "double_booked_cancel_note", "respect_owner_moves",
     ];
     public string? Subject { get; init; }
     public string? Email { get; init; }
@@ -275,7 +291,7 @@ public sealed class CatchUps
     [
         "act", "max_actions", "cancel_days", "when_shorter", "days_ahead", "note", "my_note", "bank_holiday_note",
         "when_double_booked", "double_booked_note", "double_booked_days", "max_moves_per_occurrence",
-        "cancel_if_within_working_days", "double_booked_cancel_note",
+        "cancel_if_within_working_days", "double_booked_cancel_note", "respect_owner_moves",
     ];
     public bool Act { get; set; }
     public long MaxActions { get; set; } = 20;
@@ -291,6 +307,9 @@ public sealed class CatchUps
 
     /// <summary>cancel_if_within_working_days (1.27.0): 0, off.</summary>
     public long CancelIfWithinWorkingDays { get; set; }
+
+    /// <summary>respect_owner_moves (1.40.0): true unless set. Not taken from [one_to_ones].</summary>
+    public bool RespectOwnerMoves { get; set; } = true;
     public List<CatchUpSkip> Skip { get; set; } = [];
 
     /// <summary>The [[catch_up]] entries, in order.</summary>
@@ -300,7 +319,7 @@ public sealed class CatchUps
     public LeaveHandling Handling => new()
     {
         Act = Act, CancelDays = CancelDays, WhenShorter = WhenShorter, TheirNote = Note, MyNote = MyNote, BankHolidayNote = BankHolidayNote,
-        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays,
+        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays, RespectOwnerMoves = RespectOwnerMoves,
     };
 }
 
@@ -494,6 +513,12 @@ public sealed class Settings
     /// addresses (never the body); a sent entry is kept KeepDays, the others until settled.</summary>
     public string SentDraftsFile { get; init; } = System.IO.Path.Combine(Local, "sent-drafts.json");
 
+    /// <summary>The 1:1s' and catch-ups' moves (1.40.0), by occurrence id: where each was when a run last saw it, where
+    /// mail-triage's own runs moved it, and where and when you moved it yourself (`move`, `invite --move`, or in Outlook,
+    /// as a run noticed), for respect_owner_moves. Runtime state; by default mail-triage-moves.json beside state_file.
+    /// An entry is forgotten once its occurrence has happened.</summary>
+    public string MovesFile { get; init; } = System.IO.Path.Combine(Local, "mail-triage-moves.json");
+
     /// <summary>[series] (1.39.0). Never null.</summary>
     public SeriesSettings Series { get; set; } = new();
 
@@ -599,7 +624,7 @@ public sealed class Settings
         "invite_rule", "movable_block", "one_to_ones", "one_to_one", "groups", "double_bookings", "double_booking_rule", "schedule", "leave",
         "calendar_months_ahead", "sent", "sent_file", "hold", "sent_invites_file", "unconfirmed_file", "catch_ups", "catch_up_skip", "catch_up",
         "notes", "note_rule", "notes_file", "kept_file", "journal_file", "sent_drafts_file", "send_draft",
-        "settle_minutes", "series",
+        "settle_minutes", "series", "moves_file",
     ];
 
     /// <summary>~ and %VARIABLES% expanded, with the variables given (the base's [paths], then the environment).</summary>
@@ -798,6 +823,9 @@ public sealed class Settings
             NotesFile = PathOr("notes_file", System.IO.Path.Combine(Local, "notes.json")),
             KeptFile = PathOr("kept_file", System.IO.Path.Combine(Local, "kept.json")),
             SentDraftsFile = PathOr("sent_drafts_file", System.IO.Path.Combine(Local, "sent-drafts.json")),
+            // 1.40.0: beside state_file unless set, so a folder that keeps its state together keeps this there too
+            MovesFile = PathOr("moves_file", System.IO.Path.Combine(
+                System.IO.Path.GetDirectoryName(PathOr("state_file", System.IO.Path.Combine(Local, "raised.json")))!, "mail-triage-moves.json")),
             JournalFile = Toml.Truthy(raw.Get("journal_file")) ? ToPath(Toml.Str(raw.Get("journal_file")), baseDir, env) : null,
             LogFile = PathOr("log_file", System.IO.Path.Combine(Local, "mail-triage.log")),
             Notify = (string)notify,
@@ -1037,6 +1065,7 @@ public sealed class Settings
                 reports.Add(new OneToOne(name, Toml.Str(item.Get("email")).ToLowerInvariant(), subject)
                 {
                     CancelIfWithinWorkingDays = ReadWithin(item, $"the [[one_to_one]] for {name}", full),
+                    RespectOwnerMoves = ReadRespect(item, $"the [[one_to_one]] for {name}", full),
                 });
             }
             var pattern = section.Get("leave_pattern") is { } lp ? Toml.Str(lp) : OneToOnes.DefaultLeavePattern;
@@ -1061,6 +1090,7 @@ public sealed class Settings
                 WhenShorter = WhenShorter(section, "one_to_ones", full),
                 DoubleBooked = ReadDoubleBooked(section, "[one_to_ones]", full, new DoubleBookedSettings()),
                 CancelIfWithinWorkingDays = ReadWithin(section, "[one_to_ones]", full) ?? 0,
+                RespectOwnerMoves = ReadRespect(section, "[one_to_ones]", full) ?? true,
             };
         }
         ReadCatchUps(raw, full, settings);
@@ -1202,6 +1232,14 @@ public sealed class Settings
                                           + $"{LeaveHandling.MaxWithinWorkingDays} (it's {Toml.Repr(v)}).");
     }
 
+    /// <summary>respect_owner_moves (1.40.0): true or false; null when not set.</summary>
+    private static bool? ReadRespect(TomlTable section, string where, string full)
+    {
+        if (section.Get("respect_owner_moves") is not { } v)
+            return null;
+        return v is bool b ? b : throw new SettingsException($"respect_owner_moves in {where} in {full} should be true or false (it's {Toml.Repr(v)}).");
+    }
+
     /// <summary>The handling keys of [catch_ups] or a [[catch_up]], each falling back to <paramref name="fallback"/>.</summary>
     private static LeaveHandling ReadHandling(TomlTable section, string where, string full, LeaveHandling fallback)
     {
@@ -1223,6 +1261,7 @@ public sealed class Settings
             BankHolidayNote = Note("bank_holiday_note", fallback.BankHolidayNote),
             DoubleBooked = ReadDoubleBooked(section, where, full, fallback.DoubleBooked),
             CancelIfWithinWorkingDays = ReadWithin(section, where, full) ?? fallback.CancelIfWithinWorkingDays,
+            RespectOwnerMoves = ReadRespect(section, where, full) ?? fallback.RespectOwnerMoves,
         };
     }
 
@@ -1313,6 +1352,7 @@ public sealed class Settings
             BankHolidayNote = group.BankHolidayNote,
             DoubleBooked = group.DoubleBooked,
             CancelIfWithinWorkingDays = group.CancelIfWithinWorkingDays,
+            RespectOwnerMoves = group.RespectOwnerMoves,
             Skip = skipList,
             Entries = entryList,
         };
@@ -1585,11 +1625,13 @@ public sealed class Settings
                 ["reports"] = new JsonArray(t.Reports.Select(r => (JsonNode)new JsonObject
                 {
                     ["name"] = r.Name, ["email"] = r.Email, ["subject"] = r.Subject, ["cancel_if_within_working_days"] = r.CancelIfWithinWorkingDays,
+                    ["respect_owner_moves"] = r.RespectOwnerMoves,
                 }).ToArray()),
                 ["act"] = t.Act, ["max_actions"] = t.MaxActions, ["cancel_days"] = PyJson.Float(t.CancelDays), ["midday"] = t.Midday,
                 ["days_ahead"] = t.DaysAhead, ["bank_holiday_categories"] = Strs(t.BankHolidayCategories), ["leave_pattern"] = t.LeavePattern,
                 ["report_note"] = t.ReportNote, ["my_note"] = t.MyNote, ["bank_holiday_note"] = t.BankHolidayNote, ["when_shorter"] = t.WhenShorter,
                 ["double_booked"] = Dumped(t.DoubleBooked), ["cancel_if_within_working_days"] = t.CancelIfWithinWorkingDays,
+                ["respect_owner_moves"] = t.RespectOwnerMoves,
             };
         }
         else
@@ -1602,15 +1644,19 @@ public sealed class Settings
                 ["days_ahead"] = c.DaysAhead, ["note"] = c.Note, ["my_note"] = c.MyNote, ["bank_holiday_note"] = c.BankHolidayNote,
                 ["skip"] = new JsonArray(c.Skip.Select(s => (JsonNode)new JsonObject { ["subject"] = Opt(s.Subject), ["email"] = Opt(s.Email), ["why"] = s.Why }).ToArray()),
                 ["double_booked"] = Dumped(c.DoubleBooked), ["cancel_if_within_working_days"] = c.CancelIfWithinWorkingDays,
+                ["respect_owner_moves"] = c.RespectOwnerMoves,
                 ["entries"] = new JsonArray(c.Entries.Select(e => (JsonNode)new JsonObject
                 {
                     ["subject"] = Opt(e.Subject), ["email"] = Opt(e.Email), ["why"] = e.Why, ["act"] = e.Handling.Act,
                     ["cancel_days"] = PyJson.Float(e.Handling.CancelDays), ["when_shorter"] = e.Handling.WhenShorter, ["note"] = e.Handling.TheirNote,
                     ["my_note"] = e.Handling.MyNote, ["bank_holiday_note"] = e.Handling.BankHolidayNote, ["double_booked"] = Dumped(e.Handling.DoubleBooked),
                     ["cancel_if_within_working_days"] = e.Handling.CancelIfWithinWorkingDays,
+                    ["respect_owner_moves"] = e.Handling.RespectOwnerMoves,
                 }).ToArray()),
             };
         }
+        if (OneToOnes is not null || CatchUps is not null)
+            o["moves_file"] = MovesFile;   // 1.40.0
         if (Groups.Count > 0)
         {
             var groups = new JsonObject();

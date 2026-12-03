@@ -32,6 +32,9 @@ public sealed class ByHandPreviewTests : IDisposable
 
         public bool LoseWrites { get; init; }
 
+        /// <summary>People's free/busy by address (1.40.0).</summary>
+        public Dictionary<string, List<ScheduleItem>> FreeBusy { get; } = new(StringComparer.Ordinal);
+
         public IEnumerable<JsonObject> Pages(string url, IReadOnlyList<string>? scopes = null, IReadOnlyDictionary<string, string>? headers = null)
         {
             Calls.Add(("GET", url, null));
@@ -42,6 +45,25 @@ public sealed class ByHandPreviewTests : IDisposable
             IReadOnlyDictionary<string, string>? headers = null)
         {
             Calls.Add((method, url, body?.DeepClone()));
+            if (method == "POST" && url == ReadOnlyGraph.SchedulePath)
+            {
+                // 1.40.0: someone's free/busy, as getSchedule gives it; anyone not given can't be read
+                var who = body!["schedules"]![0]!.GetValue<string>();
+                if (!FreeBusy.TryGetValue(who, out var items))
+                    return new JsonObject { ["value"] = new JsonArray(new JsonObject { ["error"] = new JsonObject { ["message"] = "not found" } }) };
+                return new JsonObject
+                {
+                    ["value"] = new JsonArray(new JsonObject
+                    {
+                        ["scheduleItems"] = new JsonArray(items.Select(i => (JsonNode)new JsonObject
+                        {
+                            ["status"] = i.Status, ["subject"] = i.Subject, ["isPrivate"] = false, ["isMeeting"] = i.IsMeeting,
+                            ["start"] = new JsonObject { ["dateTime"] = PyTime.Strftime(i.Start, "%Y-%m-%dT%H:%M:%S") + ".0000000" },
+                            ["end"] = new JsonObject { ["dateTime"] = PyTime.Strftime(i.End, "%Y-%m-%dT%H:%M:%S") + ".0000000" },
+                        }).ToArray()),
+                    }),
+                };
+            }
             if (method == "GET")
             {
                 var id = url.StartsWith("/me/events/", StringComparison.Ordinal) ? url["/me/events/".Length..].Split('?')[0] : "";
@@ -53,7 +75,7 @@ public sealed class ByHandPreviewTests : IDisposable
             return [];
         }
 
-        public List<(string Method, string Url, JsonNode? Body)> Writes => Calls.Where(c => c.Method != "GET").ToList();
+        public List<(string Method, string Url, JsonNode? Body)> Writes => Calls.Where(c => c.Method != "GET" && c.Url != ReadOnlyGraph.SchedulePath).ToList();
     }
 
     private (int Code, string Out) Run(Graph graph, params string[] args)
@@ -143,6 +165,113 @@ public sealed class ByHandPreviewTests : IDisposable
         Assert.Equal(0, code);
         Assert.Empty(graph.Writes);
         Assert.Contains("Journalled, not sent: move \"GJ and SW catchup\"", output);
+    }
+
+    // 1.40.0: the other people at the new time (3 Dec 2026: the preview said "Nothing else in your calendar then" and the
+    // other person was busy). Sarah's free/busy as getSchedule shows it.
+
+    private static ScheduleItem Sarahs(string subject, string day, string start, string end, string status = "busy", string? endDay = null) =>
+        new(At(day, start), At(endDay ?? day, end), status, subject, false, false);
+
+    [Fact]
+    public void move_preview_lists_an_attendees_clash_and_the_nearest_time_free_for_everyone()
+    {
+        var graph = new Graph(Meeting());
+        graph.FreeBusy["sarah@example.com"] = [Sarahs("Tasks / Actions", "2026-11-26", "14:00", "14:30")];
+        var (code, output) = Run(graph, "move", "mine-1", "2026-11-26T14:00", "14:25");
+        Assert.Equal(0, code);
+        Assert.Contains("Nothing else in your calendar then.", output);            // your own calendar is clear...
+        Assert.Contains("  Warning: they're busy or off then:\n    Sarah Wood: busy \"Tasks / Actions\" 14:00–14:30", output.Replace("\r\n", "\n"));
+        // the nearest start to 14:00 that suits both: 13:30 and 14:30 are as near, and the later wins
+        Assert.Contains("Nearest time that week free for everyone: Thu 26 Nov 14:30–14:55.", output);
+        Assert.Contains("Nothing sent. Run again with --yes to move it.", output);
+        Assert.Empty(graph.Writes);
+    }
+
+    [Fact]
+    public void move_preview_tentative_free_and_their_copy_of_the_meeting_dont_count()
+    {
+        var graph = new Graph(Meeting());
+        graph.FreeBusy["sarah@example.com"] =
+        [
+            Sarahs("Maybe", "2026-11-25", "15:00", "16:00", "tentative"), Sarahs("Reminder", "2026-11-25", "15:30", "15:45", "free"),
+            Sarahs("GJ and SW catchup", "2026-11-25", "15:00", "15:30"),           // their copy, where it is now
+        ];
+        var (_, output) = Run(graph, "move", "mine-1", "2026-11-25T15:15");
+        Assert.Contains("They're free then.", output);
+        Assert.DoesNotContain("Warning", output);
+        Assert.DoesNotContain("Nearest time", output);
+    }
+
+    [Fact]
+    public void move_preview_lists_their_leave()
+    {
+        var graph = new Graph(Meeting());
+        graph.FreeBusy["sarah@example.com"] = [Sarahs("Annual Leave", "2026-11-26", "00:00", "00:00", "oof", endDay: "2026-11-27")];
+        var (_, output) = Run(graph, "move", "mine-1", "2026-11-26T10:00");
+        Assert.Contains("Sarah Wood: on leave Thu 26 Nov", output);
+        Assert.DoesNotContain("out of office", output);
+        Assert.Contains("Nearest time that week free for everyone: Wed 25 Nov 17:30–18:00.", output);   // the nearest in time, not Thursday
+    }
+
+    [Fact]
+    public void move_preview_says_when_free_busy_cant_be_read()
+    {
+        var (_, output) = Run(new Graph(Meeting()), "move", "mine-1", "2026-11-26T10:00");
+        Assert.Contains("Sarah Wood: free/busy couldn't be read, so their calendar isn't checked", output);
+    }
+
+    [Fact]
+    public void move_preview_of_a_catch_up_says_the_move_stands()
+    {
+        dir.Write("config.toml", InviteSettings + "\n[catch_ups]\nact = true\nwhen_double_booked = \"move\"\n");
+        var graph = new Graph(Meeting());
+        graph.FreeBusy["sarah@example.com"] = [Sarahs("Tasks / Actions", "2026-11-26", "14:00", "14:30")];
+        var (_, output) = Run(graph, "move", "mine-1", "2026-11-26T14:00", "14:25");
+        Assert.Contains("Sarah Wood: busy", output);
+        Assert.Contains("Your move will stand: mail-triage won't move it; a clash or leave on that day will be raised for you to decide.", output);
+        Assert.DoesNotContain("would move it again", output);
+        // Not a catch-up (no [catch_ups]): nothing said about it
+        dir.Write("config.toml", InviteSettings);
+        Assert.DoesNotContain("Your move will stand", Run(graph, "move", "mine-1", "2026-11-26T14:00", "14:25").Out);
+        // Switched off: it says the rules may still change it
+        dir.Write("config.toml", InviteSettings + "\n[catch_ups]\nact = true\nrespect_owner_moves = false\n");
+        Assert.Contains("respect_owner_moves is off for it", Run(graph, "move", "mine-1", "2026-11-26T14:00", "14:25").Out);
+    }
+
+    [Fact]
+    public void move_with_yes_records_your_move_so_the_pass_leaves_it()
+    {
+        var graph = new Graph(Meeting());
+        Assert.Equal(0, Run(graph, "move", "mine-1", "2026-11-26T10:00", "--yes").Code);
+        var held = MoveLedger.Load(config).Of("mine-1", At("2026-11-26", "10:00"));
+        Assert.Equal(new MoveLedger.Held(now, "move"), held);
+        Assert.Null(MoveLedger.Load(config).Of("mine-1", At("2026-11-25", "15:00")));
+        // A preview records nothing, nor does journal mode
+        var other = new Graph(Ev("mine-3", "Sync", "2026-11-25", "11:00", "11:30", organiser: "Alex Smith", orgAddr: Me, attendees: WithSarah,
+            type: "occurrence", seriesMasterId: "s3"));
+        Run(other, "move", "mine-3", "2026-11-26T11:00");
+        Run(other, "--writes", "journal", "--journal", Path.Combine(dir.Path, "journal.txt"), "move", "mine-3", "2026-11-26T11:00", "--yes");
+        Assert.False(MoveLedger.Load(config).Data.ContainsKey("mine-3"));
+    }
+
+    [Fact]
+    public void invite_move_preview_lists_the_others_clashes_too()
+    {
+        Triage.SaveQueue(config, [DesignReview()]);
+        var graph = InviteGraph();
+        graph.FreeBusy["jordan@example.com"] = [Sarahs("Offsite", "2026-11-26", "16:00", "17:00")];
+        var (_, output) = Run(graph, "invite", "accept", "1", "--move");
+        Assert.Contains("Jordan Lee: busy \"Offsite\" 16:00–17:00", output);
+        Assert.Empty(graph.Writes);
+    }
+
+    [Fact]
+    public void invite_move_with_yes_records_your_moves()
+    {
+        Triage.SaveQueue(config, [DesignReview()]);
+        Assert.Equal(0, Run(InviteGraph(), "invite", "accept", "1", "--move", "--yes").Code);
+        Assert.Equal("invite --move", MoveLedger.Load(config).Of("mine-2", At("2026-11-26", "16:00"))!.How);
     }
 
     [Fact]

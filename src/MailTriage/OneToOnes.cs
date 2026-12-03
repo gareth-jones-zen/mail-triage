@@ -30,6 +30,13 @@ public sealed class Decision
 
     /// <summary>max_moves_per_occurrence for a clash move.</summary>
     public long MaxMoves { get; init; } = 2;
+
+    /// <summary>You moved this occurrence yourself (1.40.0): with respect_owner_moves, a move or cancel is queued
+    /// instead, and this says when and how.</summary>
+    public MoveLedger.Held? Held { get; init; }
+
+    /// <summary>For a held one: the reason it would have been moved or cancelled, so a new reason is queued again.</summary>
+    public string? Reason { get; init; }
 }
 
 /// <summary>Your weekly 1:1s with your reports, cancelled or moved when either of you is on leave (one_to_ones.py).
@@ -107,7 +114,7 @@ public static class OneToOnePlanner
         bank.Contains(day) ? Full : away.GetValueOrDefault(day);
 
     /// <summary>Whether time off of this kind overlaps the meeting: null if it can't be told (which half isn't known).</summary>
-    private static bool? Hits(string? kind, DateTime start, DateTime end, TimeSpan midday)
+    internal static bool? Hits(string? kind, DateTime start, DateTime end, TimeSpan midday)
     {
         if (kind is null)
             return false;
@@ -280,9 +287,11 @@ public static class OneToOnePlanner
 
     /// <summary>What to do with each 1:1 occurrence someone is off for (or, with when_double_booked, double-booked at).
     /// Reads only; changes nothing.</summary>
-    public static List<Decision> Plan(Settings settings, ICalendar calendar, DateTime? now = null, long? daysAhead = null)
+    public static List<Decision> Plan(Settings settings, ICalendar calendar, DateTime? now = null, long? daysAhead = null, MoveLedger? ledger = null)
     {
         var at = now ?? Clock.Now;
+        ledger ??= MoveLedger.Load(settings);   // 1.40.0: your own moves (a preview reads it; a run saves it)
+        var zone = calendar.Zone();
         var config = settings.OneToOnes!;
         // 1.14.0: with no days_ahead of its own, the invites' window (months_ahead, when set), not their days_ahead
         var ahead = daysAhead is { } d and not 0 ? d : config.DaysAhead is { } c and not 0 ? c : settings.Invites!.Days(at);
@@ -305,8 +314,9 @@ public static class OneToOnePlanner
                 var (start, _) = InviteTriage.Times(meeting);
                 if (!IsOneToOne(settings, report, meeting) || start <= at || DateOnly.FromDateTime(start) >= today.AddDays((int)ahead))
                     continue;
+                var held = ledger.Look(meeting, at, zone);
                 if (Decide(x, handling, false, meeting, midday) is { } decision)
-                    output.Add(decision);
+                    output.Add(Respect(decision, held, handling));
             }
         }
         return output.OrderBy(d => d.Start).ToList();
@@ -327,9 +337,11 @@ public static class OneToOnePlanner
     /// calendars couldn't be read (their leave isn't known), and the catch-ups found ("subject (name)"). Reads only;
     /// changes nothing.</summary>
     public static (List<Decision> Decisions, List<string> Unreadable, List<string> Watched) PlanCatchUps(Settings settings, ICalendar calendar,
-        DateTime? now = null, long? daysAhead = null)
+        DateTime? now = null, long? daysAhead = null, MoveLedger? ledger = null)
     {
         var at = now ?? Clock.Now;
+        ledger ??= MoveLedger.Load(settings);
+        var zone = calendar.Zone();
         var config = settings.CatchUps!;
         var ahead = daysAhead is { } d and not 0 ? d
             : config.DaysAhead is { } c and not 0 ? c
@@ -364,10 +376,30 @@ public static class OneToOnePlanner
                 watched.Add(label);
             var person = new OneToOne(other.Name, other.Email, meeting.StrOr("subject"));
             var x = new Context(settings, person, mine, theirs ?? [], bank, events, schedules, at, diaries, history);
-            if (Decide(x, CatchUpRules.Handling(settings, meeting, other.Email), true, meeting, midday) is { } decision)
-                output.Add(decision);
+            var held = ledger.Look(meeting, at, zone);
+            var handling = CatchUpRules.Handling(settings, meeting, other.Email);
+            if (Decide(x, handling, true, meeting, midday) is { } decision)
+                output.Add(Respect(decision, held, handling));
         }
         return (output.OrderBy(x => x.Start).ToList(), unreadable, watched);
+    }
+
+    /// <summary>respect_owner_moves (1.40.0): an occurrence you moved yourself is never moved or cancelled on its own until
+    /// it has happened, whatever the reason (a clash, either of you on leave, a bank holiday): it's queued for you instead,
+    /// with the reason and what the pass would have done as the suggestion.</summary>
+    internal static Decision Respect(Decision d, MoveLedger.Held? held, LeaveHandling g)
+    {
+        if (held is null || !g.RespectOwnerMoves || d.Action is not ("move" or "cancel"))
+            return d;
+        var suggest = d.Action == "move"
+            ? $"move it to {InviteTriage.Day(d.To!.Value.Start)}–{InviteTriage.Hm(d.To.Value.End)}, or leave it where you put it"
+            : "cancel it" + (d.Note is { Length: > 0 } n ? $" (note: \"{n}\")" : "") + ", or leave it where you put it";
+        return new Decision
+        {
+            Meeting = d.Meeting, Report = d.Report, CatchUp = d.CatchUp, Act = d.Act, Start = d.Start, End = d.End, Action = "raise",
+            Why = $"{d.Why}; held: {held.Text}, so it's queued for you instead of {(d.Action == "move" ? "moved" : "cancelled")} (respect_owner_moves)",
+            Suggest = suggest, DoubleBooked = d.DoubleBooked, MaxMoves = d.MaxMoves, Held = held, Reason = d.Why,
+        };
     }
 
     /// <summary>One occurrence: when someone's off at its time, cancel, move or raise; when nobody is, and the other person
@@ -494,6 +526,10 @@ public static class OneToOnePlanner
 
     private static string Stamp(DateTime t) => t.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture);
 
+    /// <summary>A short, stable fingerprint of a reason, for a queue key.</summary>
+    private static string Short(string text) =>
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)))[..10];
+
     /// <summary>How a run treats one group's decisions: its cap, its keys and its words (whether it acts is each
     /// decision's own, as a [[catch_up]] may say).</summary>
     private sealed record Mode(long MaxActions, string Key, string Label, string Section);
@@ -503,7 +539,12 @@ public static class OneToOnePlanner
         Action<string> log, bool dryRun = false, DateTime? now = null)
     {
         var config = settings.OneToOnes!;
-        return Apply(Plan(settings, calendar, now), new Mode(config.MaxActions, "one-to-one", "1:1", "one-to-ones"), calendar, raised, log, dryRun);
+        var ledger = MoveLedger.Load(settings);
+        var done = Apply(Plan(settings, calendar, now, ledger: ledger), new Mode(config.MaxActions, "one-to-one", "1:1", "one-to-ones"), calendar, raised, log,
+            dryRun, ledger);
+        if (!dryRun)
+            ledger.Save(settings, now ?? Clock.Now);
+        return done;
     }
 
     /// <summary>Act on PlanCatchUps() ([catch_ups], 1.26.0), with its own act and max_actions; as Run.</summary>
@@ -511,12 +552,16 @@ public static class OneToOnePlanner
         JsonObject raised, Action<string> log, bool dryRun = false, DateTime? now = null)
     {
         var config = settings.CatchUps!;
-        var (decisions, _, _) = PlanCatchUps(settings, calendar, now);
-        return Apply(decisions, new Mode(config.MaxActions, "catch-up", "catch-up", "catch-ups"), calendar, raised, log, dryRun);
+        var ledger = MoveLedger.Load(settings);
+        var (decisions, _, _) = PlanCatchUps(settings, calendar, now, ledger: ledger);
+        var done = Apply(decisions, new Mode(config.MaxActions, "catch-up", "catch-up", "catch-ups"), calendar, raised, log, dryRun, ledger);
+        if (!dryRun)
+            ledger.Save(settings, now ?? Clock.Now);
+        return done;
     }
 
     private static (List<JsonObject> Items, List<JsonObject> Acted, HashSet<string> Seen) Apply(List<Decision> decisions, Mode mode, ICalendar calendar,
-        JsonObject raised, Action<string> log, bool dryRun)
+        JsonObject raised, Action<string> log, bool dryRun, MoveLedger ledger)
     {
         var items = new List<JsonObject>();
         var acted = new List<JsonObject>();
@@ -535,11 +580,13 @@ public static class OneToOnePlanner
                 {
                     Meeting = meeting, Report = d.Report, CatchUp = d.CatchUp, Act = d.Act, Start = d.Start, End = d.End, Action = "raise",
                     Why = $"{d.Why}: moved for a clash {moves} time(s) already (max_moves_per_occurrence)", DoubleBooked = true, MaxMoves = d.MaxMoves,
+                    Held = d.Held, Reason = d.Reason,
                     Suggest = $"move it to {InviteTriage.Day(d.To!.Value.Start)}–{InviteTriage.Hm(d.To.Value.End)}, or leave it",
                 };
             if (d.Action == "raise")
             {
-                var k = $"{mode.Key}:{meeting.Req("id")}@{Stamp(d.Start)}";
+                // 1.40.0: one you moved yourself is queued again for each new reason (a new clash, new leave)
+                var k = $"{mode.Key}:{meeting.Req("id")}@{Stamp(d.Start)}" + (d.Reason is { } reason ? $"#{Short(reason)}" : "");
                 seen.Add(k);
                 if (!raised.ContainsKey(k))
                 {
@@ -553,6 +600,12 @@ public static class OneToOnePlanner
                     });
                     raised[k] = PyTime.Iso(Clock.Now, "seconds");
                     log($"{(dryRun ? "would queue" : "queued")}  [{mode.Label} and {(d.DoubleBooked ? "a clash" : "leave")}] {Describe(d)}");
+                    if (d.Held is not null)   // 1.40.0: in `deleted` too, as what the pass didn't do; nothing was changed, so not journalled
+                        acted.Add(new JsonObject
+                        {
+                            ["received"] = PyTime.Iso(d.Start, "minutes"), ["from"] = d.Report.Name, ["subject"] = subject,
+                            ["rule"] = $"{mode.Label} left where you moved it: {(d.DoubleBooked ? "double-booked" : "leave")}", ["why"] = $"{d.Why}; queued",
+                        });
                 }
                 continue;
             }
@@ -583,6 +636,8 @@ public static class OneToOnePlanner
                     else
                         calendar.Move(meeting.Req("id"), d.To!.Value.Start, d.To.Value.End, d.Note ?? "");
                 });
+                if (d.Action == "move")
+                    ledger.Automatic(meeting.Req("id"), d.To!.Value.Start, Clock.Now);   // 1.40.0: its own move, not yours
                 if (unknown is not null)
                     raised[lost] = PyTime.Iso(Clock.Now, "seconds");
                 if (d is { DoubleBooked: true, Action: "move" })

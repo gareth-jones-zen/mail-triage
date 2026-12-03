@@ -90,7 +90,7 @@ public sealed class UnconfirmedWritesTests : IDisposable
             return [];
         }
 
-        public List<string> Writes => Calls.Where(c => c.Method != "GET").Select(c => $"{c.Method} {c.Url}").ToList();
+        public List<string> Writes => Calls.Where(c => c.Method != "GET" && c.Url != ReadOnlyGraph.SchedulePath).Select(c => $"{c.Method} {c.Url}").ToList();
     }
 
     private (int Code, string Out) Run(Graph graph, params string[] args) => Run(Config, graph, args);

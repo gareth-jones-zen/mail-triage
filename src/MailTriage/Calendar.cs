@@ -47,7 +47,7 @@ public interface ICalendar
 public sealed class Calendar : ICalendar
 {
     public const string Fields = "id,subject,start,end,isAllDay,showAs,isCancelled,isOrganizer,responseStatus,responseRequested,"
-                                 + "organizer,attendees,type,seriesMasterId,webLink,bodyPreview,categories";
+                                 + "organizer,attendees,type,seriesMasterId,webLink,bodyPreview,categories,lastModifiedDateTime";
     public static readonly string[] Scopes = ["Calendars.ReadWrite"];
 
     private readonly IGraph graph;

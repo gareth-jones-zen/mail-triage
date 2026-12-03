@@ -100,7 +100,9 @@ public static class Cli
                 --series                        with decline: the whole series (otherwise only the instances)
             mail-triage move <event id> 2026-11-11T16:00 [16:50] [--yes]
                                             move one of your own meetings or blocks; without --yes, shows the move,
-                                            who gets an update and anything it would clash with
+                                            who gets an update, anything in your calendar it would clash with, each
+                                            person's clash or leave then, and the nearest time free for everyone; a
+                                            1:1 or catch-up you move stays where you put it (respect_owner_moves)
             mail-triage hold 2026-11-25T16:15 17:00 "Hold: ITS in FibreHub" [--body TEXT | --body-file FILE]
                 [--location TEXT | --room ROOM]
                 [--online] [--repeat weekly|fortnightly|"every N weeks" [--until DATE | --count N]] [--yes]
@@ -148,7 +150,8 @@ public static class Cli
                                             shows each decline it would send (each occurrence, never the series: the
                                             note, and whether the organiser is told); --decline --yes declines them
             mail-triage one-to-ones         with [one_to_ones] and/or [catch_ups]: what each run would do with your 1:1s and
-                                            catch-ups when someone's on leave (changes nothing); [--days N]
+                                            catch-ups when someone's on leave or double-booked (changes nothing), and
+                                            which you moved yourself, so would be queued instead; [--days N]
             mail-triage sent [--yes]        with [sent]: what it would delete or file in Sent Items (meeting messages you
                                             sent, rule forwards' copies), and with --yes, do it; the first --yes reads all of
                                             Sent Items, then each run reads only what's new
@@ -861,10 +864,12 @@ public static class Cli
                 }
                 else
                     Print(host.Out, "  No one else is invited, so no one is told.");
+                var ownClash = false;
                 try
                 {
                     var zone = calendar.Zone();
                     var clashes = Proposals.Clashes(calendar.Between(PyTime.At(zone, start), PyTime.At(zone, end)), eventId, start, end, allDay: true);
+                    ownClash = clashes.Count > 0;
                     if (clashes.Count == 0)
                         Print(host.Out, "  Nothing else in your calendar then.");
                     else
@@ -882,6 +887,16 @@ public static class Cli
                 {
                     Print(host.Out, $"  (Couldn't read your calendar at the new time, so clashes aren't checked: {PyStr.Head(error.Message, 120)})");
                 }
+                // 1.40.0: the other people at the new time, and whether the move stands
+                try
+                {
+                    foreach (var line in MoveCheck.Check(settings, calendar, e, start, end, Clock.Now, ownClash).Lines("  ", others.Count))
+                        Print(host.Out, line);
+                }
+                catch (Exception error) when (error is not SignInNeededException)
+                {
+                    Print(host.Out, $"  (Couldn't read the others' free/busy, so their clashes aren't checked: {PyStr.Head(error.Message, 120)})");
+                }
                 Print(host.Out, (others.Count > 0 ? "Nothing sent." : "Nothing changed.")
                                 + (!pendingMove ? " Run again with --yes to move it."
                                     : again ? " Run again with --again --yes to move it."
@@ -890,9 +905,15 @@ public static class Cli
             }
             if (pendingMove)
                 log($"unconfirmed: sending {UnconfirmedWrites.Describe(earlierMove.Entry!)} again (--again)");
+            // 1.40.0: under the run lock, so a run never plans this occurrence from where it was while it moves, and your move
+            // is recorded (moves_file) before the next run looks: the 1:1 and catch-up pass then leaves it where you put it.
+            using var runLock = Locks.Exclusive(Watcher.RunLock(settings), 600, "triage run");
+            void Mine() => MoveLedger.Update(settings, l => l.Owner(eventId, start, Clock.Now, "move", subject), log);
             if (Unconfirmed.Try(() => calendar.Move(eventId, start, end)) is { } lost)
             {
                 UnconfirmedWrites.Record(settings, moveKey, UnconfirmedWrites.MoveEntry("move", eventId, subject, oldEnd, start, end), lost, log);
+                if (door.Mode == WriteMode.Live)
+                    Mine();   // it may have gone, and it was yours
                 Print(host.Err, $"Microsoft didn't confirm the move of \"{Py.Str(e.Get("subject"))}\", so it may have gone: check Outlook "
                                 + "before moving it again. It wasn't sent twice. It's recorded: the next `move` of it checks whether it landed.");
                 return 1;
@@ -904,6 +925,7 @@ public static class Cli
             }
             if (pendingMove)
                 UnconfirmedWrites.Clear(settings, moveKey, "sent again with --again, and confirmed", log);
+            Mine();
             log($"moved  {Py.Str(e.Get("subject"))}: {InviteTriage.Day(oldStart)} -> {InviteTriage.Day(start)}–{InviteTriage.Hm(end)}"
                 + (InviteTriage.People(e).Count <= 1 ? "" : " (attendees get an update)"));
             Activity.Write(settings, log, "move", ActivityJournal.By.Hand, e.Str("subject"), "by hand",

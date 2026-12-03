@@ -301,6 +301,8 @@ public static class DoubleBookingPlanner
                     if (unknown is not null)
                         record["unconfirmed"] = unknown;
                     done[other.Id] = record;   // even when the answer was lost: never made twice
+                    if (r.Action == "move")   // 1.40.0: mail-triage's own move, so a run doesn't take it for yours
+                        MoveLedger.Update(settings, l => l.Automatic(other.Id, r.To!.Value.Start, Clock.Now), log);
                 }
                 raised[c.Key] = PyTime.Iso(Clock.Now, "seconds");   // settled: off the queue, as nothing adds it to seen
             }
