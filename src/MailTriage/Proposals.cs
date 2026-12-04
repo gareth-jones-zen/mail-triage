@@ -87,8 +87,10 @@ public static class Proposals
     /// are queued as emails, each once, saying why. (queue items, acted, keys seen).
     /// <para>1.31.0: the proposer's note (the proposal's body, boilerplate gone) goes with each one accepted, for `deleted`
     /// and any [[note_rule]] (notes).</para></summary>
+    /// <para>1.42.0: with <paramref name="declines"/>, a "Declined" response to one of your 1:1s or catch-ups (when_declined)
+    /// is that handler's, from the same read; and a queued "no rule matched" response is looked at once more for it.</para>
     public static (List<JsonObject> Items, List<JsonObject> Acted, HashSet<string> Seen) Run(Settings settings, Mailbox mailbox, ICalendar calendar,
-        JsonObject raised, Action<string> log, bool dryRun = false, DateTime? now = null, NoteTaker? notes = null)
+        JsonObject raised, Action<string> log, bool dryRun = false, DateTime? now = null, NoteTaker? notes = null, Declines? declines = null)
     {
         var at = now ?? Clock.Now;
         var items = new List<JsonObject>();
@@ -102,7 +104,8 @@ public static class Proposals
                 if (m.Str("@odata.type") != "#microsoft.graph.eventMessageResponse")
                     continue;
                 var k = m.Str("internetMessageId") is { Length: > 0 } key ? key : m.Req("id");
-                if (raised.ContainsKey(k))
+                var requeued = raised.ContainsKey(k);
+                if (requeued && declines?.Requeue.Contains(k) != true)
                 {
                     seen.Add(k);
                     continue;
@@ -113,14 +116,28 @@ public static class Proposals
                 JsonObject? full = null;
                 try
                 {
-                    full = mailbox.Graph.Request($"/me/messages/{m.Req("id")}"
-                                                 + "?$expand=microsoft.graph.eventMessage/event($select=id,isOrganizer,isCancelled,subject)", scopes: MailAndCalendar);
+                    full = declines?.Read(m.Req("id")) ?? ReadResponse(mailbox.Graph, m.Req("id"));
                     if (!full.Truthy("proposedNewTime"))
-                        continue;   // an ordinary reply: nothing to decide
+                    {
+                        // 1.42.0: a decline of your 1:1 or catch-up; otherwise an ordinary reply, nothing to decide
+                        if (declines?.Take(m, full, k, requeued, items, acted, seen) != true && requeued)
+                            seen.Add(k);
+                        continue;
+                    }
+                    if (requeued)
+                    {
+                        seen.Add(k);   // a proposal queued earlier as "no rule matched": left as it is
+                        continue;
+                    }
                     judged = Judge(settings, calendar, m, full, at);
                 }
                 catch (M365Graph.GraphRequestException error) when ((int)error.Status is 400 or 404)
                 {
+                    if (requeued)
+                    {
+                        seen.Add(k);
+                        continue;
+                    }
                     judged = (false, $"couldn't read the proposal (Graph said {(int)error.Status}); decide in Outlook", null);
                 }
                 var (ok, why, plan) = judged;
@@ -177,6 +194,11 @@ public static class Proposals
         }
         return (items, acted, seen);
     }
+
+    /// <summary>A meeting response read whole (proposedNewTime and responseType can't be $select-ed: Graph refused the
+    /// first with a 400 on 13 Nov 2026), with its meeting: the sweep's read, shared with the decline handler (1.42.0).</summary>
+    internal static JsonObject ReadResponse(IGraph graph, string id) =>
+        graph.Request($"/me/messages/{id}?$expand=microsoft.graph.eventMessage/event($select=id,isOrganizer,isCancelled,subject)", scopes: MailAndCalendar);
 
     /// <summary>What's read of a meeting for the note in its email (1.31.0): its subject, organiser and series.</summary>
     private const string NoteFields = "subject,organizer,seriesMasterId";

@@ -1377,6 +1377,8 @@ act = false                       # true: cancel and move; false: only record wh
 #                                 # max_moves_per_occurrence = 2, double_booked_cancel_note (1.27.0)
 # cancel_if_within_working_days = 0   # 1.27.0: cancel instead of moving to within this many working days of the last one
 # respect_owner_moves = true      # 1.40.0: an occurrence you moved yourself is queued, never moved or cancelled on its own
+# when_declined = "off"           # 1.42.0: or "move", "ask": when they decline an occurrence (below); with
+#                                 # declined_note, declined_days = 7, declined_raise_within_working_days = 3
 
 [[one_to_one]]
 name = "Sam Jones"                # as in your "Sam Jones annual leave" entries
@@ -1384,6 +1386,7 @@ email = "sam@example.com"         # must be in the meeting
 # subject = "Weekly 1-2-1 - Sam"  # default: subject_format
 # cancel_if_within_working_days   # 1.27.0: this report's own; default [one_to_ones]'
 # respect_owner_moves             # 1.40.0: this report's own; default [one_to_ones]'
+# when_declined, declined_note, declined_days, declined_raise_within_working_days   # 1.42.0: this report's own; default [one_to_ones]'
 
 # moves_file = "%EA_LOCAL%/mail-triage-moves.json"   (top level, 1.40.0; default: mail-triage-moves.json beside state_file)
 ```
@@ -1430,6 +1433,8 @@ act = true                        # false: only record what it would do
 # double_booked_cancel_note = "Cancelling this week as you've got a clash - we'll pick up next week"   # 1.27.0
 # cancel_if_within_working_days = 0   # 1.27.0; not taken from [one_to_ones]
 # respect_owner_moves = true      # 1.40.0; not taken from [one_to_ones]
+# when_declined = "off"; declined_note = "Moved as you can't make it - hope this time works"   # 1.42.0; not taken from [one_to_ones]
+# declined_days = 7; declined_raise_within_working_days = 3
 
 [[catch_up_skip]]                 # never a catch-up: subject (a pattern) and/or email; both must match if both given
 subject = '^Mentoring'
@@ -1447,8 +1452,9 @@ A `[[catch_up]]` matches a catch-up by `subject` (a pattern, case ignored, anywh
 other person's address); with both, both must match, and the first entry that matches wins. **It takes every setting
 `[catch_ups]` does except `max_actions` and `days_ahead`** (which are per run): `act`, `cancel_days`, `when_shorter`,
 `note`, `my_note`, `bank_holiday_note`, `when_double_booked`, `double_booked_note`, `double_booked_days`,
-`max_moves_per_occurrence`, (1.27.0) `cancel_if_within_working_days` and `double_booked_cancel_note`, and (1.40.0)
-`respect_owner_moves`.
+`max_moves_per_occurrence`, (1.27.0) `cancel_if_within_working_days` and `double_booked_cancel_note`, (1.40.0)
+`respect_owner_moves`, and (1.42.0) `when_declined`, `declined_note`, `declined_days` and
+`declined_raise_within_working_days`.
 
 **Precedence: the entry's own value, then `[catch_ups]`', then (for the notes only) `[one_to_ones]`', then the
 default.** So an entry that sets everything is configured completely separately: changing `[catch_ups]` or
@@ -1476,6 +1482,65 @@ table above decides.
   moved again for a clash: it's queued for you, with the slot the rule would have used. On 3 Dec 2026 a 1:1 moved by hand
   into the other person's busy time was moved again by the next run, two minutes later, and they were sent the update.
   See below.
+
+### When they decline it: `when_declined` (1.42.0)
+
+With `when_declined = "move"` (on `[one_to_ones]`, a `[[one_to_one]]`, `[catch_ups]` or a `[[catch_up]]`; `"off"` unless
+set), **when the other person declines one occurrence of a 1:1 or catch-up you organise, it moves to the nearest time you're
+both free**, they get the update with `declined_note` at the top of its description, and their "Declined" email is
+deleted, as an accepted proposal is. `"ask"` queues it instead, with that time as the suggestion. `"off"` leaves the
+response to triage like any other email (so other people's settings see no change).
+
+- **Which responses.** A meeting response in `[invites] proposals_folders` that says **Declined**, with or without a
+  comment, and **proposes no new time** (a proposal is still `accept_proposals`', unchanged). A tentative isn't a
+  decline. The folder pass leaves a decline this handles to the same sweep that reads proposals.
+- **Which meetings.** One you organise that's one of your `[[one_to_one]]`s or a catch-up, where the person declining is
+  the other person in it (rooms don't count). A group meeting, or one someone else organises, is untouched: its response
+  is triaged as before. Only that occurrence, never the series.
+- **Where it goes.** The 1:1s' slot finding: **the same time on the nearest day**, else the slot nearest in time, within
+  `working_hours`, on a weekday neither of you is off (leave, bank holidays), with both of you free (their free/busy),
+  from now to `declined_days` (7) calendar days after the occurrence, and **ending by the series' next occurrence that
+  isn't cancelled**.
+- **Already started or passed is fine**: a decline that arrived before the occurrence ended, for one today or later,
+  moves it (nobody met). One that arrived after it ended, or for an earlier day, is left as any email.
+- **Queued for you instead** (type `one-to-one`, rule `1:1 declined` or `catch-up declined`, the decline left in its
+  folder; once per decline), with the reason and a suggested time, when:
+  - there's **no free slot** in that window (the suggestion is the nearest free slot in the week either side, or cancel);
+  - the slot is **too close to the next one**: within `declined_raise_within_working_days` (3; 0 off; at most 10) working
+    days of the series' next occurrence. Working days are counted after the slot's date up to and including the next
+    one's, Monday to Friday, less bank holidays and either of your days off: *nearest free time Fri 11 Dec 10:00 is 2
+    working days before the next one, Tue 15 Dec: within declined_raise_within_working_days = 3*;
+  - the slot is **too soon after the one before it** (`cancel_if_within_working_days`, where set): queued, never
+    cancelled, for a decline;
+  - **you moved it yourself** (`respect_owner_moves`): your move stands;
+  - mail-triage has already moved it `max_moves_per_occurrence` times (its clash moves and decline moves count together);
+  - they declined **the whole series**, not one occurrence;
+  - **someone else is in it too** (a `[[one_to_one]]` with a third person added, or a `[[catch_up]]` matched by its subject);
+  - it has moved since they declined (unless mail-triage's double-booked rule moved it for that decline: then the
+    email is simply deleted);
+  - `when_declined = "ask"`.
+- **In `mail-triage deleted`**: `1:1 moved: declined` or `catch-up moved: declined`, with *Pat Boss declined Wed 18 Nov
+  10:00–10:30; moved to Thu 19 Nov 10:00–10:30; note: "..."*; journalled as a move (the undo: `mail-triage move` back);
+  the email's key is kept, so `restore` can bring it back. The move is mail-triage's own in `moves_file`, so it isn't
+  mistaken for yours, and the double-booked rule doesn't move it again for the same decline while their answer still
+  reads "declined". A move whose answer is lost is never resent, and its email is left where it is.
+- **`run --dry-run`** logs what it would do (`would move  [1:1 declined] ...`, `would queue  [catch-up declined] ...`).
+- **A decline queued before 1.42.0** (as "no rule matched", in a `proposals_folders` folder), or before its
+  `when_declined` was set, is **looked at once by the next run**: moved (and taken off the queue) or queued as above;
+  anything that isn't a decline it handles stays as it was. Nothing to do by hand.
+- **`when_double_booked`** already counts their declining as a clash (where their answer shows on the occurrence),
+  within `double_booked_days`. `when_declined` acts on the decline email itself, for an occurrence at any distance
+  within the search window, so the two agree; the decline is usually seen first.
+- **Precedence**: as for `respect_owner_moves`: a `[[one_to_one]]`'s own, then `[one_to_ones]`'; a `[[catch_up]]`'s own,
+  then `[catch_ups]`' (not `[one_to_ones]`'). `act` doesn't apply: `when_declined` is its own switch.
+
+```toml
+[catch_ups]
+when_declined = "move"            # or "ask"; "off" (the default)
+# declined_note = "Moved as you can't make it - hope this time works"
+# declined_days = 7               # how far past the occurrence to look (1 to 28), never past the next one
+# declined_raise_within_working_days = 3   # a slot this close to the next occurrence is queued (0: off)
+```
 
 ### Your own moves stand: `respect_owner_moves` (1.40.0)
 

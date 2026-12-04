@@ -49,7 +49,7 @@ public sealed class Decision
 /// their own calendar (CatchUpRules), with their own settings.
 /// 1.27.0: cancel_if_within_working_days cancels, rather than moves, an occurrence whose new date would land within that
 /// many working days after the occurrence before it.</summary>
-public static class OneToOnePlanner
+public static partial class OneToOnePlanner
 {
     public const string Full = "full", Am = "AM", Pm = "PM", Half = "half";   // Half: a half day, but which half isn't known
     public const int Weekdays = 5;
@@ -245,7 +245,7 @@ public static class OneToOnePlanner
     /// <summary>cancel_if_within_working_days (1.27.0): why a move to <paramref name="to"/> should be a cancellation
     /// instead, as it would land within that many working days after the occurrence before it; null to move it (off, no
     /// occurrence before it found, or far enough after it).</summary>
-    private static string? TooSoon(Context x, LeaveHandling g, JsonObject meeting, DateTime to)
+    private static string? TooSoon(Context x, LeaveHandling g, JsonObject meeting, DateTime to, string instead = "cancelled instead")
     {
         if (g.CancelIfWithinWorkingDays <= 0 || x.History.Previous(meeting) is not { } previous)
             return null;
@@ -256,7 +256,7 @@ public static class OneToOnePlanner
         var gap = day < from ? "before the last one"
             : day == from ? "on the same day as the last one"
             : $"{count} working day{(count == 1 ? "" : "s")} after the last one";
-        return $"moving it to {InviteTriage.Day(to)} would be {gap} ({PyTime.Strftime(from, "%a %d %b")}), so cancelled instead "
+        return $"moving it to {InviteTriage.Day(to)} would be {gap} ({PyTime.Strftime(from, "%a %d %b")}), so {instead} "
                + $"(cancel_if_within_working_days = {g.CancelIfWithinWorkingDays})";
     }
 
@@ -574,6 +574,10 @@ public static class OneToOnePlanner
             var subject = $"{Py.Str(meeting.Get("subject"))}: {InviteTriage.Day(d.Start)}–{InviteTriage.Hm(d.End)}";
             // A clash move counts against max_moves_per_occurrence; past it, it's asked instead
             var movesKey = $"{mode.Key}-clash-moves:{meeting.Req("id")}";
+            // 1.42.0: moved here already for their decline (when_declined); their "declined" may not have reset yet
+            if (d.DoubleBooked && d.Why.StartsWith($"{d.Report.Name} has declined it", StringComparison.Ordinal)
+                && raised.Str($"{mode.Key}-declined-moved:{meeting.Req("id")}") == Stamp(d.Start))
+                continue;
             var moves = raised.Get(movesKey) is JsonValue v && v.TryGetValue<long>(out var count) ? count : 0;
             if (d is { DoubleBooked: true, Action: "move" } && moves >= d.MaxMoves)
                 d = new Decision

@@ -164,6 +164,9 @@ public sealed class OneToOne(string name, string email, string subject)
 
     /// <summary>respect_owner_moves on this [[one_to_one]] (1.40.0); null: [one_to_ones]'.</summary>
     public bool? RespectOwnerMoves { get; init; }
+
+    /// <summary>The decline settings of this [[one_to_one]] (1.42.0), each key it leaves out filled from [one_to_ones]'.</summary>
+    public DeclinedSettings? Declined { get; init; }
 }
 
 public sealed class OneToOnes
@@ -196,11 +199,14 @@ public sealed class OneToOnes
     /// <summary>respect_owner_moves (1.40.0): true unless set.</summary>
     public bool RespectOwnerMoves { get; set; } = true;
 
+    /// <summary>when_declined and its settings (1.42.0): off unless set.</summary>
+    public DeclinedSettings Declined { get; set; } = new();
+
     /// <summary>The 1:1s' handling, as one group.</summary>
     public LeaveHandling Handling => new()
     {
         Act = Act, CancelDays = CancelDays, WhenShorter = WhenShorter, TheirNote = ReportNote, MyNote = MyNote, BankHolidayNote = BankHolidayNote,
-        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays, RespectOwnerMoves = RespectOwnerMoves,
+        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays, RespectOwnerMoves = RespectOwnerMoves, Declined = Declined,
     };
 
     /// <summary>One report's handling: the group's, with its [[one_to_one]]'s cancel_if_within_working_days and
@@ -209,7 +215,23 @@ public sealed class OneToOnes
     {
         CancelIfWithinWorkingDays = report.CancelIfWithinWorkingDays ?? CancelIfWithinWorkingDays,
         RespectOwnerMoves = report.RespectOwnerMoves ?? RespectOwnerMoves,
+        Declined = report.Declined ?? Declined,
     };
+}
+
+/// <summary>When the other person declines one occurrence of a 1:1 or catch-up you organise (1.42.0), by a "Declined"
+/// meeting response that proposes no new time: "move" it to the nearest time you're both free (with `declined_note`),
+/// "ask" (queue it for you), or "off" (the default: the response is triaged as any other email). The search looks
+/// `declined_days` calendar days past the occurrence, never past the series' next occurrence; a slot within
+/// `declined_raise_within_working_days` working days of that next occurrence is queued, not moved (0: off).</summary>
+public sealed record DeclinedSettings
+{
+    public static readonly string[] Choices = ["move", "ask", "off"];
+    public const string DefaultNote = "Moved as you can't make it - hope this time works";
+    public string When { get; init; } = "off";
+    public string Note { get; init; } = DefaultNote;
+    public long Days { get; init; } = 7;
+    public long RaiseWithin { get; init; } = 3;
 }
 
 /// <summary>When the other person is double-booked at a 1:1 or catch-up you organise (1.26.0): something busy or out of
@@ -266,6 +288,9 @@ public sealed record LeaveHandling
     /// until it has happened: what would have changed it is queued for you instead, once for each new reason. On unless
     /// set: a safety fix (3 Dec 2026: a 1:1 moved by hand into a clash was moved again two minutes later).</summary>
     public bool RespectOwnerMoves { get; init; } = true;
+
+    /// <summary>when_declined, declined_note, declined_days and declined_raise_within_working_days (1.42.0).</summary>
+    public DeclinedSettings Declined { get; init; } = new();
 }
 
 /// <summary>A [[catch_up]] (1.26.0): one catch-up configured on its own, matched by subject (a pattern, case ignored,
@@ -278,6 +303,7 @@ public sealed class CatchUpEntry
         "subject", "email", "why", "act", "cancel_days", "when_shorter", "note", "my_note", "bank_holiday_note",
         "when_double_booked", "double_booked_note", "double_booked_days", "max_moves_per_occurrence",
         "cancel_if_within_working_days", "double_booked_cancel_note", "respect_owner_moves",
+        "when_declined", "declined_note", "declined_days", "declined_raise_within_working_days",
     ];
     public string? Subject { get; init; }
     public string? Email { get; init; }
@@ -296,6 +322,7 @@ public sealed class CatchUps
         "act", "max_actions", "cancel_days", "when_shorter", "days_ahead", "note", "my_note", "bank_holiday_note",
         "when_double_booked", "double_booked_note", "double_booked_days", "max_moves_per_occurrence",
         "cancel_if_within_working_days", "double_booked_cancel_note", "respect_owner_moves",
+        "when_declined", "declined_note", "declined_days", "declined_raise_within_working_days",
     ];
     public bool Act { get; set; }
     public long MaxActions { get; set; } = 20;
@@ -314,6 +341,9 @@ public sealed class CatchUps
 
     /// <summary>respect_owner_moves (1.40.0): true unless set. Not taken from [one_to_ones].</summary>
     public bool RespectOwnerMoves { get; set; } = true;
+
+    /// <summary>when_declined and its settings (1.42.0): off unless set. Not taken from [one_to_ones].</summary>
+    public DeclinedSettings Declined { get; set; } = new();
     public List<CatchUpSkip> Skip { get; set; } = [];
 
     /// <summary>The [[catch_up]] entries, in order.</summary>
@@ -323,7 +353,7 @@ public sealed class CatchUps
     public LeaveHandling Handling => new()
     {
         Act = Act, CancelDays = CancelDays, WhenShorter = WhenShorter, TheirNote = Note, MyNote = MyNote, BankHolidayNote = BankHolidayNote,
-        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays, RespectOwnerMoves = RespectOwnerMoves,
+        DoubleBooked = DoubleBooked, CancelIfWithinWorkingDays = CancelIfWithinWorkingDays, RespectOwnerMoves = RespectOwnerMoves, Declined = Declined,
     };
 }
 
@@ -1064,6 +1094,7 @@ public sealed class Settings
             if (!PyRegex.Get("([01]\\d|2[0-3]):[0-5]\\d").FullMatch(midday))
                 throw new SettingsException($"midday in [one_to_ones] in {full} should look like \"13:00\".");
             var form = section.Get("subject_format") is { } sf ? Toml.Str(sf) : "Weekly 1-2-1 - {first}";
+            var declined = ReadDeclined(section, "[one_to_ones]", full, new DeclinedSettings());
             var reports = new List<OneToOne>();
             foreach (var item in Toml.Tables(raw.Get("one_to_one")))
             {
@@ -1076,6 +1107,7 @@ public sealed class Settings
                 {
                     CancelIfWithinWorkingDays = ReadWithin(item, $"the [[one_to_one]] for {name}", full),
                     RespectOwnerMoves = ReadRespect(item, $"the [[one_to_one]] for {name}", full),
+                    Declined = ReadDeclined(item, $"the [[one_to_one]] for {name}", full, declined),
                 });
             }
             var pattern = section.Get("leave_pattern") is { } lp ? Toml.Str(lp) : OneToOnes.DefaultLeavePattern;
@@ -1101,6 +1133,7 @@ public sealed class Settings
                 DoubleBooked = ReadDoubleBooked(section, "[one_to_ones]", full, new DoubleBookedSettings()),
                 CancelIfWithinWorkingDays = ReadWithin(section, "[one_to_ones]", full) ?? 0,
                 RespectOwnerMoves = ReadRespect(section, "[one_to_ones]", full) ?? true,
+                Declined = declined,
             };
         }
         ReadCatchUps(raw, full, settings);
@@ -1250,6 +1283,33 @@ public sealed class Settings
         return v is bool b ? b : throw new SettingsException($"respect_owner_moves in {where} in {full} should be true or false (it's {Toml.Repr(v)}).");
     }
 
+    /// <summary>when_declined ("move", "ask" or "off"), declined_note (text), declined_days (1 to 28) and
+    /// declined_raise_within_working_days (0, off, to LeaveHandling.MaxWithinWorkingDays) (1.42.0), each falling back to
+    /// <paramref name="fallback"/>.</summary>
+    private static DeclinedSettings ReadDeclined(TomlTable section, string where, string full, DeclinedSettings fallback)
+    {
+        var when = fallback.When;
+        if (section.Get("when_declined") is { } w)
+            when = w is string s && DeclinedSettings.Choices.Contains(s)
+                ? s
+                : throw new SettingsException($"when_declined in {where} in {full} should be \"move\", \"ask\" or \"off\" (it's {Toml.Repr(w)}).");
+        var note = fallback.Note;
+        if (section.Get("declined_note") is { } n)
+            note = n is string text && text.Length > 0 ? text : throw new SettingsException($"declined_note in {where} in {full} should be text.");
+        var days = fallback.Days;
+        if (section.Get("declined_days") is { } d)
+            days = d is long l and >= 1 and <= 28
+                ? l
+                : throw new SettingsException($"declined_days in {where} in {full} should be a whole number from 1 to 28 (it's {Toml.Repr(d)}).");
+        var within = fallback.RaiseWithin;
+        if (section.Get("declined_raise_within_working_days") is { } r)
+            within = r is long l and >= 0 and <= LeaveHandling.MaxWithinWorkingDays
+                ? l
+                : throw new SettingsException($"declined_raise_within_working_days in {where} in {full} should be a whole number from 0 (off) to "
+                                              + $"{LeaveHandling.MaxWithinWorkingDays} (it's {Toml.Repr(r)}).");
+        return new DeclinedSettings { When = when, Note = note, Days = days, RaiseWithin = within };
+    }
+
     /// <summary>The handling keys of [catch_ups] or a [[catch_up]], each falling back to <paramref name="fallback"/>.</summary>
     private static LeaveHandling ReadHandling(TomlTable section, string where, string full, LeaveHandling fallback)
     {
@@ -1272,6 +1332,7 @@ public sealed class Settings
             DoubleBooked = ReadDoubleBooked(section, where, full, fallback.DoubleBooked),
             CancelIfWithinWorkingDays = ReadWithin(section, where, full) ?? fallback.CancelIfWithinWorkingDays,
             RespectOwnerMoves = ReadRespect(section, where, full) ?? fallback.RespectOwnerMoves,
+            Declined = ReadDeclined(section, where, full, fallback.Declined),
         };
     }
 
@@ -1363,6 +1424,7 @@ public sealed class Settings
             DoubleBooked = group.DoubleBooked,
             CancelIfWithinWorkingDays = group.CancelIfWithinWorkingDays,
             RespectOwnerMoves = group.RespectOwnerMoves,
+            Declined = group.Declined,
             Skip = skipList,
             Entries = entryList,
         };
@@ -1578,6 +1640,10 @@ public sealed class Settings
         {
             ["when"] = d.When, ["note"] = d.Note, ["days"] = d.Days, ["max_moves"] = d.MaxMoves, ["cancel_note"] = d.CancelNote,
         };
+        JsonObject Declines(DeclinedSettings d) => new()
+        {
+            ["when"] = d.When, ["note"] = d.Note, ["days"] = d.Days, ["raise_within_working_days"] = d.RaiseWithin,
+        };
         var o = new JsonObject
         {
             ["path"] = Path,
@@ -1635,13 +1701,13 @@ public sealed class Settings
                 ["reports"] = new JsonArray(t.Reports.Select(r => (JsonNode)new JsonObject
                 {
                     ["name"] = r.Name, ["email"] = r.Email, ["subject"] = r.Subject, ["cancel_if_within_working_days"] = r.CancelIfWithinWorkingDays,
-                    ["respect_owner_moves"] = r.RespectOwnerMoves,
+                    ["respect_owner_moves"] = r.RespectOwnerMoves, ["declined"] = r.Declined is { } rd ? Declines(rd) : null,
                 }).ToArray()),
                 ["act"] = t.Act, ["max_actions"] = t.MaxActions, ["cancel_days"] = PyJson.Float(t.CancelDays), ["midday"] = t.Midday,
                 ["days_ahead"] = t.DaysAhead, ["bank_holiday_categories"] = Strs(t.BankHolidayCategories), ["leave_pattern"] = t.LeavePattern,
                 ["report_note"] = t.ReportNote, ["my_note"] = t.MyNote, ["bank_holiday_note"] = t.BankHolidayNote, ["when_shorter"] = t.WhenShorter,
                 ["double_booked"] = Dumped(t.DoubleBooked), ["cancel_if_within_working_days"] = t.CancelIfWithinWorkingDays,
-                ["respect_owner_moves"] = t.RespectOwnerMoves,
+                ["respect_owner_moves"] = t.RespectOwnerMoves, ["declined"] = Declines(t.Declined),
             };
         }
         else
@@ -1654,14 +1720,14 @@ public sealed class Settings
                 ["days_ahead"] = c.DaysAhead, ["note"] = c.Note, ["my_note"] = c.MyNote, ["bank_holiday_note"] = c.BankHolidayNote,
                 ["skip"] = new JsonArray(c.Skip.Select(s => (JsonNode)new JsonObject { ["subject"] = Opt(s.Subject), ["email"] = Opt(s.Email), ["why"] = s.Why }).ToArray()),
                 ["double_booked"] = Dumped(c.DoubleBooked), ["cancel_if_within_working_days"] = c.CancelIfWithinWorkingDays,
-                ["respect_owner_moves"] = c.RespectOwnerMoves,
+                ["respect_owner_moves"] = c.RespectOwnerMoves, ["declined"] = Declines(c.Declined),
                 ["entries"] = new JsonArray(c.Entries.Select(e => (JsonNode)new JsonObject
                 {
                     ["subject"] = Opt(e.Subject), ["email"] = Opt(e.Email), ["why"] = e.Why, ["act"] = e.Handling.Act,
                     ["cancel_days"] = PyJson.Float(e.Handling.CancelDays), ["when_shorter"] = e.Handling.WhenShorter, ["note"] = e.Handling.TheirNote,
                     ["my_note"] = e.Handling.MyNote, ["bank_holiday_note"] = e.Handling.BankHolidayNote, ["double_booked"] = Dumped(e.Handling.DoubleBooked),
                     ["cancel_if_within_working_days"] = e.Handling.CancelIfWithinWorkingDays,
-                    ["respect_owner_moves"] = e.Handling.RespectOwnerMoves,
+                    ["respect_owner_moves"] = e.Handling.RespectOwnerMoves, ["declined"] = Declines(e.Handling.Declined),
                 }).ToArray()),
             };
         }

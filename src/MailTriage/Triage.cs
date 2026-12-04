@@ -118,11 +118,12 @@ public static class Triage
     /// when free, otherwise queue it with the reason). Until 1.6.2 the folder pass got there first once the Inbox was
     /// triaged (16 Nov 2026): it queued the proposal as "no rule", and the sweep then skipped it as already raised, so a
     /// proposal GJ was free for (Yahya's, 17 Nov) was never accepted. One extra read per meeting reply not yet seen.</summary>
-    private static bool LeftToProposals(Settings settings, Mailbox mailbox, Folder folder, JsonObject message) =>
-        settings.Invites is { AcceptProposals: true } invites
+    /// <para>1.42.0: and a decline of one of your 1:1s or catch-ups that when_declined handles (Declines).</para>
+    private static bool LeftToProposals(Settings settings, Mailbox mailbox, Folder folder, JsonObject message, Declines? declines) =>
+        settings.Invites is { } invites
         && invites.ProposalsFolders.Contains(folder.Name, StringComparer.OrdinalIgnoreCase)
         && message.Str("@odata.type") == "#microsoft.graph.eventMessageResponse"
-        && Proposals.IsProposal(mailbox.Graph, message.Req("id"));
+        && ((invites.AcceptProposals && Proposals.IsProposal(mailbox.Graph, message.Req("id"))) || declines?.Wants(message) == true);
 
     public static RunReport Run(Settings settings, Mailbox mailbox, ICalendar? calendar, bool dryRun, Action<string> log, Handlers? handlers = null)
     {
@@ -141,6 +142,7 @@ public static class Triage
                 waiting.TryAdd(Py.Str(k), i);
         var resolved = new HashSet<string>(StringComparer.Ordinal);
         var notes = NoteTaker.For(settings, mailbox, raised, dryRun, log);   // 1.31.0: the notes in what's answered without asking
+        var declines = Declines.For(settings, mailbox, calendar, raised, previous, log, dryRun);   // 1.42.0: when_declined
         // 1.33.0: each thing the run did, recorded, is also a line in the shared activity journal; only when it really went
         // (not a dry run, nor --writes journal or refuse).
         var journalLive = !dryRun && mailbox.Writer is GraphWrites { Sends: true };
@@ -185,8 +187,8 @@ public static class Triage
                     again++;
                     continue;
                 }
-                if (LeftToProposals(settings, mailbox, folder, message))
-                    continue;   // a new time proposed: the proposals sweep below decides it (1.6.2)
+                if (LeftToProposals(settings, mailbox, folder, message, declines))
+                    continue;   // a new time proposed (1.6.2), or a decline when_declined handles (1.42.0): the sweep below decides it
                 var text = $"{message.Fmt("subject")}\n{message.Fmt("bodyPreview")}";
                 Rule? rule;
                 string? note = null;
@@ -406,7 +408,9 @@ public static class Triage
             }
             if (invites.ProposalsFolders.Count > 0)
             {
-                var (pItems, pActed, pSeen) = Proposals.Run(settings, mailbox, cal, raised, log, dryRun, notes: notes);
+                var (pItems, pActed, pSeen) = Proposals.Run(settings, mailbox, cal, raised, log, dryRun, notes: notes, declines: declines);
+                if (declines is not null)
+                    resolved.UnionWith(declines.Gone);   // moved and deleted: off the queue
                 added.AddRange(pItems);
                 seen.UnionWith(pSeen);
                 foreach (var a in pActed)
