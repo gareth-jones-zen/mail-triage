@@ -14,9 +14,10 @@ public sealed class CliHost
     /// <summary>Whether log lines are echoed to Out (the console exe, unless --scheduled).</summary>
     public bool Echo { get; init; } = true;
 
-    /// <summary>The Graph for a run: settings and interactive (null: decide by console) to an IGraph.</summary>
+    /// <summary>The Graph for a run: settings and interactive (null: decide by console) to an IGraph. 1.43.0: M365Graph's
+    /// notices (retries, slow calls, waits for an Outlook slot) go to the log file too.</summary>
     public Func<Settings, bool?, IGraph> Graph { get; init; } =
-        (settings, interactive) => new M365GraphAdapter(M365GraphAdapter.Create(settings, interactive));
+        (settings, interactive) => new M365GraphAdapter(M365GraphAdapter.Create(settings, interactive, M365GraphAdapter.GraphLog(settings)));
 
     /// <summary>How sign-in asks for a token interactively.</summary>
     public Action<Settings> SignIn { get; init; } = settings =>
@@ -452,7 +453,10 @@ public static class Cli
         if (args.Command == "autostart")
             return AutostartCommand(args.Positional[0], settings, host);
         if (args.Command == "watch")
-            return Watcher.Watch(settings, (s, watchLog) => RunOnce(s, host.Graph(s, false), args, watchLog, false), host.Notify);
+        {
+            var folders = new FolderIds();   // 1.43.0: mail folders' ids, looked up once for the life of the watcher
+            return Watcher.Watch(settings, (s, watchLog) => RunOnce(s, host.Graph(s, false), args, watchLog, false, folders), host.Notify);
+        }
         if (args.Command == "which")
         {
             var rule = settings.RuleFor(args.Positional[0], args.Positional.Count > 1 ? args.Positional[1] : "");
@@ -645,11 +649,15 @@ public static class Cli
     }
 
     /// <summary>Handlers run only when the run may write: a handler writes outside the write door.</summary>
-    private static RunReport RunWith(Settings settings, IGraph graph, WriteDoor door, bool dryRun, Action<string> log)
+    /// <para>1.43.0: the done line comes last, after Sent Items, with how long the whole run took and how many Graph calls it
+    /// made (when the Graph counts them).</para>
+    internal static RunReport RunWith(Settings settings, IGraph graph, WriteDoor door, bool dryRun, Action<string> log, FolderIds? folders = null)
     {
-        var mailbox = new Mailbox(graph, door.Mail, dryRun);
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var callsBefore = (graph as IGraphCalls)?.Calls;
+        var mailbox = new Mailbox(graph, door.Mail, dryRun) { Folders = folders };
         var report = Triage.Run(settings, mailbox, settings.Invites is null ? null : new Calendar(graph, door.Calendar), dryRun, log,
-            door.Mode == WriteMode.Live && !dryRun ? new Handlers(settings) : null);
+            door.Mode == WriteMode.Live && !dryRun ? new Handlers(settings) : null, logDone: false);
         if (settings.Sent is not null)
         {
             try
@@ -661,11 +669,17 @@ public static class Cli
                 log($"sent: failed: {error.GetType().Name}: {error.Message}");   // Sent Items never stops the triage run
             }
         }
+        log(report.Done + Took(started.Elapsed, (graph as IGraphCalls)?.Calls - callsBefore));
         return report;
     }
 
-    private static RunReport RunOnce(Settings settings, IGraph graph, Args args, Action<string> log, bool dryRun) =>
-        RunWith(settings, graph, Door(args, graph, args.Writes, settings), dryRun, log);
+    /// <summary>"; took 6.2s, 14 Graph calls" for the done line (1.43.0); without a count, just the time.</summary>
+    internal static string Took(TimeSpan elapsed, long? calls) =>
+        $"; took {elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}s"
+        + (calls is { } n ? $", {n} Graph call{(n == 1 ? "" : "s")}" : "");
+
+    private static RunReport RunOnce(Settings settings, IGraph graph, Args args, Action<string> log, bool dryRun, FolderIds? folders = null) =>
+        RunWith(settings, graph, Door(args, graph, args.Writes, settings), dryRun, log, folders);
 
     /// <summary>`kept` (1.33.0): what `keep` took off the queue, newest last, each with the number `requeue` takes.</summary>
     private static int KeptCommand(Settings settings, bool json, CliHost host)

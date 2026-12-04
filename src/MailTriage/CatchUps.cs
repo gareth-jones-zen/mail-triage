@@ -75,6 +75,34 @@ public static class CatchUpRules
     {
         private readonly Dictionary<string, List<ScheduleItem>?> cache = new(StringComparer.Ordinal);
 
+        /// <summary>Read these people's calendars together (1.43.0): one getSchedule for up to 20 of them per chunk of the
+        /// window, rather than one each. Each is then what Of would have read alone: null if any chunk of theirs couldn't
+        /// be read. People already read are left out.</summary>
+        public void Prefetch(IEnumerable<string> addresses)
+        {
+            var wanted = addresses.Where(a => !cache.ContainsKey(a)).Distinct(StringComparer.Ordinal).ToList();
+            if (wanted.Count == 0)
+                return;
+            var items = wanted.ToDictionary(a => a, List<ScheduleItem>? (_) => [], StringComparer.Ordinal);
+            for (var from = first; from < last; from = from.AddDays(ChunkDays))
+            {
+                var to = from.AddDays(ChunkDays) < last ? from.AddDays(ChunkDays) : last;
+                var asked = wanted.Where(a => items[a] is not null).ToList();
+                if (asked.Count == 0)
+                    break;
+                var chunk = calendar.ScheduleItemsFor(asked, from.ToDateTime(TimeOnly.MinValue), to.ToDateTime(TimeOnly.MinValue));
+                foreach (var a in asked)
+                {
+                    if (chunk.GetValueOrDefault(a) is { } got)
+                        items[a]!.AddRange(got);
+                    else
+                        items[a] = null;
+                }
+            }
+            foreach (var a in wanted)
+                cache[a] = items[a]?.Distinct().ToList();
+        }
+
         public List<ScheduleItem>? Of(string address)
         {
             if (cache.TryGetValue(address, out var known))

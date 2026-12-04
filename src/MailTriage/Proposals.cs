@@ -98,8 +98,10 @@ public static class Proposals
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var name in settings.Invites!.ProposalsFolders)
         {
-            const string query = "$top=50&$select=id,internetMessageId,subject,from,receivedDateTime,webLink";
-            foreach (var m in mailbox.Graph.Pages($"/me/mailFolders/{mailbox.FolderId(name)}/messages?{query}", Mailbox.Scopes))
+            // 1.43.0: from the folder's `since` when it's a triage folder too (the folder pass never reads before it, and nor
+            // does this now), and read whole before any of it is acted on.
+            var query = SweepQuery(Since(settings, name));
+            foreach (var m in mailbox.InFolder(name, id => mailbox.Graph.Pages($"/me/mailFolders/{id}/messages?{query}", Mailbox.Scopes).ToList()))
             {
                 if (m.Str("@odata.type") != "#microsoft.graph.eventMessageResponse")
                     continue;
@@ -110,6 +112,8 @@ public static class Proposals
                     seen.Add(k);
                     continue;
                 }
+                if (!requeued && raised.ContainsKey(ReadBefore + k))
+                    continue;   // 1.43.0: read before, and neither a proposal nor a decline: nothing here will ever act on it
                 // No $select: Graph reads it against the base message type and refuses proposedNewTime with a
                 // 400 (13 Nov 2026, which failed every run for an hour). The whole message carries it.
                 (bool Ok, string Why, (string Id, DateTime Start, DateTime End)? Plan) judged;
@@ -122,6 +126,8 @@ public static class Proposals
                         // 1.42.0: a decline of your 1:1 or catch-up; otherwise an ordinary reply, nothing to decide
                         if (declines?.Take(m, full, k, requeued, items, acted, seen) != true && requeued)
                             seen.Add(k);
+                        if (!requeued && !dryRun && Settled(full))
+                            raised[ReadBefore + k] = PyTime.Iso(Clock.Now, "seconds");
                         continue;
                     }
                     if (requeued)
@@ -193,6 +199,26 @@ public static class Proposals
             }
         }
         return (items, acted, seen);
+    }
+
+    /// <summary>Recorded in the raised state (1.43.0) for a meeting response the sweep has read whole and found to be neither
+    /// a proposal nor a decline (an acceptance, a tentative without a new time): that never changes, so it isn't read again.
+    /// A decline is always read again, as its meeting, the calendar or when_declined can change what's done with it.</summary>
+    public const string ReadBefore = "response-read:";
+
+    /// <summary>Whether a response read whole is settled for good (1.43.0): no new time proposed, and not a decline.</summary>
+    internal static bool Settled(JsonObject full) =>
+        !full.Truthy("proposedNewTime") && full.Str("responseType") != "declined" && full.Str("meetingMessageType") != "meetingDeclined";
+
+    /// <summary>The `since` of a proposals folder that's also a triage folder ([[folder]], any case); null for none.</summary>
+    internal static string? Since(Settings settings, string folder) =>
+        settings.Folders.FirstOrDefault(f => string.Equals(f.Name, folder, StringComparison.OrdinalIgnoreCase))?.Since;
+
+    /// <summary>The sweep's listing: every message in the folder, or (1.43.0) those received from its `since`.</summary>
+    internal static string SweepQuery(string? since)
+    {
+        const string query = "$top=50&$select=id,internetMessageId,subject,from,receivedDateTime,webLink";
+        return since is null ? query : Url.Encode([("$filter", $"receivedDateTime ge {since}T00:00:00Z")]) + "&" + query;
     }
 
     /// <summary>A meeting response read whole (proposedNewTime and responseType can't be $select-ed: Graph refused the

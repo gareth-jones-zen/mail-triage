@@ -28,6 +28,13 @@ public interface IGraph
     bool? Granted(IReadOnlyList<string> scopes) => null;
 }
 
+/// <summary>How many requests a Graph has sent (1.43.0): each request, and each page of a paged read; a retry isn't
+/// counted again (M365Graph logs each). A run's done line says how many it made.</summary>
+public interface IGraphCalls
+{
+    long Calls { get; }
+}
+
 /// <summary>A write was asked of a Graph that only reads: a bug, never a decision. Nothing was sent.</summary>
 public sealed class WriteRefusedException(string what) : Exception($"Refused a write ({what}): this run may only read.");
 
@@ -62,22 +69,26 @@ public sealed class ReadOnlyGraph(IGraph inner) : IGraph
 /// first). The calls go through a small transport so the mapping is tested without a network.
 /// <para>Retries follow M365Graph's policy by method: a GET or DELETE is retried after a 5xx or a dropped connection; a
 /// POST or PATCH is sent once, and an answer lost after sending (a 5xx, a timeout, a reset) throws
-/// GraphDeliveryUnknownException, never resent. The one POST that only reads (getSchedule) is retried as a GET is.</para></summary>
-public sealed class M365GraphAdapter : IGraph
+/// GraphDeliveryUnknownException, never resent. The one POST that only reads (getSchedule) is retried as a GET is.</para>
+/// <para>1.43.0: pages are read here, a GET per @odata.nextLink (as M365Graph's PagesAsync reads them), so every page is
+/// counted (<see cref="IGraphCalls"/>).</para></summary>
+public sealed class M365GraphAdapter : IGraph, IGraphCalls
 {
     private readonly Func<string, HttpMethod, JsonNode?, IReadOnlyList<string>?, IReadOnlyDictionary<string, string>?, GraphRetryPolicy?, Task<JsonObject>> request;
-    private readonly Func<string, IReadOnlyList<string>?, IReadOnlyDictionary<string, string>?, IAsyncEnumerable<JsonNode?>> pages;
+    private readonly Func<string, IReadOnlyList<string>?, IReadOnlyDictionary<string, string>?, IAsyncEnumerable<JsonNode?>>? pages;
+    private long calls;
 
     public M365GraphAdapter(GraphClient client)
-        : this((url, method, body, scopes, headers, policy) => client.RequestAsync(url, method, body, scopes, headers, policy: policy),
-               (url, scopes, headers) => client.PagesAsync(url, scopes, headers))
+        : this((url, method, body, scopes, headers, policy) => client.RequestAsync(url, method, body, scopes, headers, policy: policy), null)
     {
         Client = client;
     }
 
+    /// <summary>pages, when given, stands in for the paged read (a test's, counted as one call); null reads each page
+    /// through request.</summary>
     internal M365GraphAdapter(
         Func<string, HttpMethod, JsonNode?, IReadOnlyList<string>?, IReadOnlyDictionary<string, string>?, GraphRetryPolicy?, Task<JsonObject>> request,
-        Func<string, IReadOnlyList<string>?, IReadOnlyDictionary<string, string>?, IAsyncEnumerable<JsonNode?>> pages)
+        Func<string, IReadOnlyList<string>?, IReadOnlyDictionary<string, string>?, IAsyncEnumerable<JsonNode?>>? pages)
     {
         this.request = request;
         this.pages = pages;
@@ -85,27 +96,53 @@ public sealed class M365GraphAdapter : IGraph
 
     public GraphClient? Client { get; }
 
+    /// <summary>Requests sent through this adapter so far: each request, and each page of a paged read.</summary>
+    public long Calls => Interlocked.Read(ref calls);
+
     /// <summary>The policy a call gets: retried as a read for getSchedule (a POST that only reads); otherwise M365Graph's
     /// default for the method (null).</summary>
     internal static GraphRetryPolicy? PolicyFor(string url, string method) =>
         method == "POST" && url == ReadOnlyGraph.SchedulePath ? GraphRetryPolicy.Read : null;
 
     public JsonObject Request(string url, string method = "GET", JsonNode? body = null, IReadOnlyList<string>? scopes = null,
-        IReadOnlyDictionary<string, string>? headers = null) =>
-        request(url, new HttpMethod(method), body, scopes, headers, PolicyFor(url, method)).GetAwaiter().GetResult();
+        IReadOnlyDictionary<string, string>? headers = null)
+    {
+        Interlocked.Increment(ref calls);
+        return request(url, new HttpMethod(method), body, scopes, headers, PolicyFor(url, method)).GetAwaiter().GetResult();
+    }
 
     public IEnumerable<JsonObject> Pages(string url, IReadOnlyList<string>? scopes = null, IReadOnlyDictionary<string, string>? headers = null)
     {
-        foreach (var item in pages(url, scopes, headers).ToBlockingEnumerable())
-            if (item is JsonObject o)
-                yield return o;
+        if (pages is not null)
+        {
+            Interlocked.Increment(ref calls);
+            foreach (var item in pages(url, scopes, headers).ToBlockingEnumerable())
+                if (item is JsonObject o)
+                    yield return o;
+            yield break;
+        }
+        // As M365Graph's PagesAsync: a GET per page, the same scopes and headers on each, until there's no nextLink.
+        string? next = url;
+        while (!string.IsNullOrEmpty(next))
+        {
+            Interlocked.Increment(ref calls);
+            var page = request(next, HttpMethod.Get, null, scopes, headers, null).GetAwaiter().GetResult();
+            if (page["value"] is JsonArray items)
+                foreach (var item in items)
+                    if (item is JsonObject o)
+                        yield return o;
+            next = page["@odata.nextLink"] is JsonValue link && link.TryGetValue<string>(out var text) ? text : null;
+        }
     }
 
     /// <summary>With M365Graph's Write policy whatever the method: only a 429, or a request that never connected, is sent
     /// again; a 5xx or an answer lost after sending throws GraphDeliveryUnknownException.</summary>
     public JsonObject RequestOnce(string url, string method, JsonNode? body, IReadOnlyList<string>? scopes = null,
-        IReadOnlyDictionary<string, string>? headers = null) =>
-        request(url, new HttpMethod(method), body, scopes, headers, GraphRetryPolicy.Write).GetAwaiter().GetResult();
+        IReadOnlyDictionary<string, string>? headers = null)
+    {
+        Interlocked.Increment(ref calls);
+        return request(url, new HttpMethod(method), body, scopes, headers, GraphRetryPolicy.Write).GetAwaiter().GetResult();
+    }
 
     /// <summary>A silent token request (interactive false): never a browser; nothing is sent to Graph with it.</summary>
     public bool? Granted(IReadOnlyList<string> scopes)
@@ -128,7 +165,9 @@ public sealed class M365GraphAdapter : IGraph
     }
 
     /// <summary>A client as cli.py's client(): the settings' cache, tenant and login hint, never a browser when
-    /// interactive is false.</summary>
+    /// interactive is false. log gets M365Graph's notices (each retry, a call slower than 15 s, a wait for an Outlook
+    /// slot); with none they go to standard error, which the windowless watcher loses (1.43.0: the CLI passes
+    /// <see cref="GraphLog"/>).</summary>
     public static GraphClient Create(Settings settings, bool? interactive, Action<string>? log = null) =>
         new(new GraphClientOptions
         {
@@ -140,4 +179,25 @@ public sealed class M365GraphAdapter : IGraph
             SignInHint = "At a console, run: mail-triage sign-in",
             Log = log,
         });
+
+    /// <summary>Where M365Graph's notices go (1.43.0): the tool's log, each line "graph: ...", and standard error as before
+    /// (seen at a console, nowhere in the background exe). Never throws.</summary>
+    public static Action<string> GraphLog(Settings settings, TextWriter? echo = null)
+    {
+        var file = WinBackground.Logger.Create(settings.LogFile);
+        var err = echo ?? Console.Error;
+        return text =>
+        {
+            file($"graph: {text}");
+            try
+            {
+                err.WriteLine(text);
+                err.Flush();
+            }
+            catch (Exception error) when (error is IOException or ObjectDisposedException)
+            {
+                // the log file still has it
+            }
+        };
+    }
 }

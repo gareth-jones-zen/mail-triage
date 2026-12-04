@@ -16,6 +16,10 @@ public sealed record RunReport(int Deleted, int Filed, int New, int Waiting, int
     /// <summary>Automatic calendar writes whose answer was lost, so they may or may not have gone (never resent; listed in
     /// `deleted` under "Couldn't confirm"). The watcher notifies when there are any.</summary>
     public int Unconfirmed { get; init; }
+
+    /// <summary>The run's "done: ..." line (1.43.0: the CLI logs it once Sent Items is done too, with how long the run
+    /// took and its Graph calls).</summary>
+    public string Done { get; init; } = "";
 }
 
 /// <summary>One triage run, and what happens to the queue afterwards (triage.py).
@@ -125,8 +129,17 @@ public static class Triage
         && message.Str("@odata.type") == "#microsoft.graph.eventMessageResponse"
         && ((invites.AcceptProposals && Proposals.IsProposal(mailbox.Graph, message.Req("id"))) || declines?.Wants(message) == true);
 
-    public static RunReport Run(Settings settings, Mailbox mailbox, ICalendar? calendar, bool dryRun, Action<string> log, Handlers? handlers = null)
+    /// <para>logDone false (1.43.0): the done line isn't logged, only returned (RunReport.Done), for the caller to log
+    /// once the rest of the run is done.</para>
+    public static RunReport Run(Settings settings, Mailbox mailbox, ICalendar? calendar, bool dryRun, Action<string> log, Handlers? handlers = null,
+        bool logDone = true)
     {
+        // 1.43.0: the passes share one calendar read, read again only after the run has written to the calendar
+        if (calendar is not null and not RunCalendar && settings.Invites is not null)
+        {
+            var (first, last) = RunCalendar.Span(settings, Clock.Now);
+            calendar = new RunCalendar(calendar, first, last);
+        }
         var raised = StateFiles.LoadObject(settings.StateFile, () => []);
         var previous = Queue(settings);
         Checks.Graph = mailbox.Graph;   // for the checks that read Graph (sharepoint-access, 1.12.0)
@@ -158,7 +171,7 @@ public static class Triage
 
         foreach (var folder in settings.Folders)
         {
-            foreach (var message in mailbox.Messages(mailbox.FolderId(folder.Name), folder.Since))
+            foreach (var message in mailbox.InFolder(folder.Name, id => mailbox.Messages(id, folder.Since)))
             {
                 var key = Key(message);
                 seen.Add(key);
@@ -187,8 +200,10 @@ public static class Triage
                     again++;
                     continue;
                 }
-                if (LeftToProposals(settings, mailbox, folder, message, declines))
-                    continue;   // a new time proposed (1.6.2), or a decline when_declined handles (1.42.0): the sweep below decides it
+                // A new time proposed (1.6.2), or a decline when_declined handles (1.42.0): the sweep below decides it. One the
+                // sweep has read before and found neither (1.43.0) isn't read again.
+                if (!raised.ContainsKey(Proposals.ReadBefore + key) && LeftToProposals(settings, mailbox, folder, message, declines))
+                    continue;
                 var text = $"{message.Fmt("subject")}\n{message.Fmt("bodyPreview")}";
                 Rule? rule;
                 string? note = null;
@@ -445,7 +460,7 @@ public static class Triage
             foreach (var name in invites.RequestsFolders)
             {
                 // Oldest first (1.31.0), so each meeting's description is compared with the version before it.
-                foreach (var m in Proposals.AnsweredRequests(mailbox.Graph, mailbox.FolderId(name), invites.DeletePast)
+                foreach (var m in mailbox.InFolder(name, id => Proposals.AnsweredRequests(mailbox.Graph, id, invites.DeletePast))
                              .OrderBy(m => m.Str("receivedDateTime") ?? "", StringComparer.Ordinal))
                 {
                     if (raised.ContainsKey(Restores.Marker + Key(m)))
@@ -508,13 +523,15 @@ public static class Triage
             SaveQueue(settings, [.. carried, .. added]);
         }
         var unconfirmed = items.Count(Unconfirmed.Is) - unconfirmedBefore;
-        var report = new RunReport(deleted, filed, added.Count, carried.Count, Math.Max(0, again - carried.Count), invitesNew)
-            { Handled = handled, Forwarded = forwarded, Unconfirmed = unconfirmed };
-        log($"done: {deleted} deleted, " + (filed > 0 ? $"{filed} filed, " : "") + (forwarded > 0 ? $"{forwarded} forwarded, " : "")
-            + (handled > 0 ? $"{handled} handled, " : "") + $"{added.Count} new to review"
-            + (invitesNew > 0 ? $" ({invitesNew} invites)" : "") + $", {carried.Count} still waiting from earlier runs, {report.Kept} seen before and kept"
-            + (unconfirmed > 0 ? $"; {unconfirmed} calendar change(s) may or may not have gone (see `mail-triage deleted`)" : ""));
-        return report;
+        var keptCount = Math.Max(0, again - carried.Count);
+        var doneLine = $"done: {deleted} deleted, " + (filed > 0 ? $"{filed} filed, " : "") + (forwarded > 0 ? $"{forwarded} forwarded, " : "")
+                       + (handled > 0 ? $"{handled} handled, " : "") + $"{added.Count} new to review"
+                       + (invitesNew > 0 ? $" ({invitesNew} invites)" : "") + $", {carried.Count} still waiting from earlier runs, {keptCount} seen before and kept"
+                       + (unconfirmed > 0 ? $"; {unconfirmed} calendar change(s) may or may not have gone (see `mail-triage deleted`)" : "");
+        if (logDone)
+            log(doneLine);
+        return new RunReport(deleted, filed, added.Count, carried.Count, keptCount, invitesNew)
+            { Handled = handled, Forwarded = forwarded, Unconfirmed = unconfirmed, Done = doneLine };
     }
 
     /// <summary>Why a queued invite is no longer pending (1.41.0): its meeting still has a date to come that isn't

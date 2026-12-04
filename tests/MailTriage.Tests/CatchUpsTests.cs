@@ -208,9 +208,79 @@ public sealed class CatchUpLeave : CatchUpBase
         Calendar = new FakeCalendar(Diary());
         var (_, _, watched) = OneToOnePlanner.PlanCatchUps(Config, Calendar, Now, daysAhead: 90);
         Assert.Equal(["Alex / Sam catch-up (Sam Jones)", "Weekly 1-2-1 - Alex (Pat Boss)"], watched);
-        Assert.Equal([Sam, Sam, "pat@example.com", "pat@example.com"], Calendar.AskedItems.Select(a => a.Address));   // once per person, in two chunks
+        // Once per person in each of two chunks: 1.43.0 reads everyone together, chunk by chunk
+        Assert.Equal([Sam, "pat@example.com", Sam, "pat@example.com"], Calendar.AskedItems.Select(a => a.Address));
         Assert.All(Calendar.AskedItems, a => Assert.True((a.End - a.Start).TotalDays <= 60));
-        Assert.Equal(Calendar.AskedItems[0].End, Calendar.AskedItems[1].Start);
+        Assert.Equal(Calendar.AskedItems[0].End, Calendar.AskedItems[2].Start);
+        Assert.Equal(Calendar.AskedItems[0].Start, Calendar.AskedItems[1].Start);
+    }
+
+    [Fact]
+    public void everyone_is_asked_for_together_and_each_gets_what_a_read_alone_would_give()
+    {
+        // 1.43.0: one getSchedule for all of them (up to 20). Sam's leave still decides Sam's catch-up, and Uma's calendar,
+        // which couldn't be read, is still reported as such, beside it.
+        var uma = Tuesdays.Select(day => Mine($"u-{day[5..]}", "Alex / Uma", day, "15:00", "15:30", [("Uma Reed", "unreadable@example.com", "required")]));
+        Calendar = new FakeCalendar([.. Diary(), .. uma]);
+        Calendar.Entries[Sam] = [AllDay("Annual leave", "2026-11-23", "2026-11-27")];
+        var (decisions, unreadable, _) = OneToOnePlanner.PlanCatchUps(Config, Calendar, Now);
+        Assert.Equal(["Uma Reed"], unreadable);
+        Assert.Equal("cancel", decisions.Single(d => d.Meeting.Req("id") == "sam-11-24").Action);   // Sam off all week
+        var batch = Assert.Single(Calendar.Batches);
+        Assert.Contains(Sam, batch);
+        Assert.Contains("unreadable@example.com", batch);
+        Assert.Equal(batch.Count, Calendar.AskedItems.Count);           // each person asked for once
+    }
+
+    [Fact]
+    public void the_graph_calendar_asks_one_getschedule_for_everyone_and_reads_each_entry_as_its_own()
+    {
+        var graph = new ScheduleGraph();
+        var calendar = new Calendar(graph, WriteDoor.Refusing().Calendar);
+        var start = new DateTime(2026, 11, 16);
+        var found = calendar.ScheduleItemsFor([Sam, "pat@example.com", "gone@example.com", Sam], start, start.AddDays(7));
+        var call = Assert.Single(graph.Bodies);
+        Assert.Equal([Sam, "pat@example.com", "gone@example.com"], call["schedules"]!.AsArray().Select(n => (string)n!));
+        Assert.Equal("Annual leave", Assert.Single(found[Sam]!).Subject);
+        Assert.Empty(found["pat@example.com"]!);
+        Assert.Null(found["gone@example.com"]);                        // an error for one person: only theirs unread
+        // One alone reads as before
+        Assert.Equal("Annual leave", Assert.Single(calendar.ScheduleItems(Sam, start, start.AddDays(7))!).Subject);
+        Assert.Equal(2, graph.Bodies.Count);
+    }
+
+    /// <summary>getSchedule as Graph answers it: in the order asked, Sam off, Pat free, "gone" an error; the scheduleId in
+    /// another case, as Graph may give it.</summary>
+    private sealed class ScheduleGraph : IGraph
+    {
+        public List<JsonObject> Bodies { get; } = [];
+
+        public JsonObject Request(string url, string method = "GET", JsonNode? body = null, IReadOnlyList<string>? scopes = null,
+            IReadOnlyDictionary<string, string>? headers = null)
+        {
+            Assert.Equal((ReadOnlyGraph.SchedulePath, "POST"), (url, method));
+            Bodies.Add((JsonObject)body!.DeepClone());
+            var value = new JsonArray();
+            foreach (var who in body!["schedules"]!.AsArray().Select(n => (string)n!))
+                value.Add((JsonNode)(who switch
+                {
+                    Sam => new JsonObject
+                    {
+                        ["scheduleId"] = Sam.ToUpperInvariant(),
+                        ["scheduleItems"] = new JsonArray(new JsonObject
+                        {
+                            ["status"] = "oof", ["subject"] = "Annual leave", ["start"] = new JsonObject { ["dateTime"] = "2026-11-17T00:00:00.0000000" },
+                            ["end"] = new JsonObject { ["dateTime"] = "2026-11-18T00:00:00.0000000" },
+                        }),
+                    },
+                    "gone@example.com" => new JsonObject { ["scheduleId"] = who, ["error"] = new JsonObject { ["message"] = "not found" } },
+                    _ => new JsonObject { ["scheduleId"] = who, ["scheduleItems"] = new JsonArray() },
+                }));
+            return new JsonObject { ["value"] = value };
+        }
+
+        public IEnumerable<JsonObject> Pages(string url, IReadOnlyList<string>? scopes = null, IReadOnlyDictionary<string, string>? headers = null) =>
+            throw new InvalidOperationException(url);
     }
 
     [Fact]

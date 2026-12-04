@@ -92,7 +92,7 @@ days = "Mon-Fri"          # ...on these days
 
 [[folder]]
 name = "Newsletters"      # display name, found anywhere in your folder tree
-since = "2026-09-17"      # optional: never touch older mail, which you may be keeping
+since = "2026-09-17"      # optional: never touch older mail, which you may be keeping (nor, from 1.43.0, does the proposals sweep)
 
 [[folder]]
 name = "Inbox"
@@ -274,6 +274,42 @@ background-tools-lib's `ReportLeaveTitles`, the titles calendar-team-leave-sync 
 - **Unattended deletes stay visible.** Everything the rules delete is recorded, and `mail-triage deleted` lists what went since you last cleared the queue, grouped by rule (`--all` for the last 60 days). `list` says how many. A rule that starts catching the wrong mail shows up there, and the email is still in Deleted Items: **`mail-triage restore <n>` brings it back** (1.32.0, [below](#restoring-an-email-restore-1320)). A meeting email answered without asking shows its sender's note there too (1.31.0, below). Since 1.32.0 an email you `delete` by hand is recorded too, under "Emails deleted by hand".
 - **The watcher runs once at start, then every `every_minutes` within `hours`**, so logging on in the evening still clears the day's mail, and checking Outlook in the afternoon finds the folders already tidy. One watcher per settings file; it logs `alive` hourly and notifies a failure once, until a run succeeds.
 - **The watcher never opens a browser.** A lapsed sign-in is notified, and `mail-triage sign-in` at a console fixes it.
+
+### What a run reads, and what it says it took (1.43.0)
+
+A quiet run of the watcher took about 14 s and 28 Graph calls, most of them the same reads each time: each pass read
+the calendar over its own window (three reads, seven pages, ~11 s of the 14), each catch-up person's free/busy was a
+call of its own, every folder was found again by walking the folder tree, and the proposals sweep listed the whole
+Inbox. Measured against a real mailbox with `run --dry-run` (4 Dec 2026): **14.6 s and 28 calls before, 7.1 s and 16
+calls after** (11 in the watcher, which keeps the folder ids). What changed, and what didn't:
+
+- **The done line says how long the run took and how many Graph calls it made**: `done: 0 deleted, … ; took 7.1s, 16
+  Graph calls` (each request, and each page of a paged read; a retry isn't counted again). It comes last, after Sent
+  Items. **M365Graph's notices go to the log** as `graph: …` lines: each retry, a call slower than 15 s, and a wait for
+  one of the three Outlook slots the tools share. Until now they went to standard error, which the windowless watcher
+  loses.
+- **One calendar read for the run.** The first pass to read the calendar reads the run's whole span (from this week's
+  Monday to the end of the widest window a pass uses: the invites' months ahead, the 1:1s' and catch-ups' windows), and
+  every pass is answered from it as calendarView would answer its own window (the events overlapping it, in order, each
+  a copy). **A write through the calendar (an answer, a move, a cancellation, a removal) drops it**, so the next pass
+  reads again and sees what the earlier one did, as it always has; a write whose answer is lost drops it too. Reads
+  outside the span (a 1:1's history before Monday, a decline planned further out) and every other read (one event,
+  what's on at one time, free/busy) go to Graph as before.
+- **One getSchedule for every catch-up person** (up to 20 a call), in the same 60-day chunks; each person's answer is
+  read as their own read was, so one whose calendar can't be read is still "couldn't read" and the rest aren't touched.
+- **The proposals sweep reads a triage folder from its `since`**, as the folder pass does: a reply from before it is
+  never looked at (the folder pass never touches mail before `since`, and since this version nor does the sweep). A
+  proposals folder that isn't a triage folder, or has no `since`, is read whole as before. The listing is read in full
+  before any of it is acted on.
+- **A reply read once and found to be neither a proposal nor a decline isn't read again** (an acceptance, a tentative
+  with no new time): that can't change, so it's recorded in `state_file` as `response-read:<its key>`, and neither the
+  folder pass nor the sweep reads it again. **A decline is always read again**: its meeting, the calendar or
+  `when_declined` can change what's done with it. A dry run records nothing.
+- **Folder ids are looked up once**: once a run, and once for the life of the watcher; a folder Graph no longer knows by
+  that id (deleted and made again) is looked up again and the read carries on.
+- **Unchanged**: one run at a time (the run lock over the whole run), each email in the same order, every write sent
+  once and journalled as before, and nothing that may have reached Microsoft sent again. The Outlook cap of three
+  requests in flight across the tools is M365Graph's, and nothing here reads in parallel.
 
 ## Meeting invites
 

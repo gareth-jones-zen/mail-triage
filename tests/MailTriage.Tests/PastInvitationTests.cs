@@ -343,14 +343,16 @@ public sealed class PastInvitationTests : IDisposable
         var config = Config();
         Triage.SaveQueue(config, [Queued()]);
         File.WriteAllText(config.StateFile, "{\"invite:S1\": \"2026-12-03T09:11:49\"}");
-        var accepted = Make.Ev("o1", "Regular catch-up", "2027-01-14", "10:30", "11:00", response: "accepted", type: "occurrence", seriesMasterId: "S1");
+        // Inside the run's window (30 days from 3 Dec): 1.43.0's one calendar read answers each pass as calendarView would,
+        // so an occurrence outside it isn't seen, as Graph wouldn't return it (the fake used to return it anyway).
+        var accepted = Make.Ev("o1", "Regular catch-up", "2026-12-17", "10:30", "11:00", response: "accepted", type: "occurrence", seriesMasterId: "S1");
         var log = new List<string>();
         Run(config, new PastGraph(), log, new FakeCalendar([accepted]));
         Assert.Empty(Triage.Queue(config));
         Assert.Contains(log, l => l.EndsWith(": answered elsewhere (in Outlook)", StringComparison.Ordinal));
 
         Triage.SaveQueue(config, [Queued()]);
-        var pending = Make.Ev("o1", "Regular catch-up", "2027-01-14", "10:30", "11:00", type: "occurrence", seriesMasterId: "S1");
+        var pending = Make.Ev("o1", "Regular catch-up", "2026-12-17", "10:30", "11:00", type: "occurrence", seriesMasterId: "S1");
         log.Clear();
         Run(config, new PastGraph(), log, new FakeCalendar([pending]));
         Assert.Single(Triage.Queue(config));

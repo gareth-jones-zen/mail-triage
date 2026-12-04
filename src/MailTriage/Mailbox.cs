@@ -24,8 +24,46 @@ public sealed class Mailbox
 
     public IReadOnlyList<string> ReadScopes { get; }
 
-    /// <summary>By display name, searching the whole tree, as triage folders are often nested.</summary>
+    /// <summary>Folder ids already looked up (1.43.0): this run's own unless the watcher gives one that lasts as long as it
+    /// does. A null given is a cache of the mailbox's own.</summary>
+    public FolderIds? Folders
+    {
+        get => folders;
+        init => folders = value ?? new FolderIds();
+    }
+
+    private readonly FolderIds folders = new();
+
+    /// <summary>By display name, searching the whole tree, as triage folders are often nested. 1.43.0: remembered in
+    /// <see cref="Folders"/>; <see cref="InFolder{T}"/> looks it up again if Graph no longer knows the id.</summary>
     public string FolderId(string name)
+    {
+        if (folders.Get(name) is { } known)
+            return known;
+        var id = LookUpFolder(name);
+        folders.Set(name, id);
+        return id;
+    }
+
+    /// <summary>A read of one folder by its name (1.43.0): through the remembered id, and once more through a fresh
+    /// look-up if Graph answers 404 for it (the folder was deleted and made again, or renamed and another given its name).
+    /// read must finish its reading before it returns (a list, not a lazy sequence), so a 404 is seen here.</summary>
+    public T InFolder<T>(string name, Func<string, T> read)
+    {
+        var remembered = folders.Get(name) is not null;
+        var id = FolderId(name);
+        try
+        {
+            return read(id);
+        }
+        catch (M365Graph.GraphRequestException error) when ((int)error.Status == 404 && remembered)
+        {
+            folders.Forget(name);
+            return read(FolderId(name));
+        }
+    }
+
+    private string LookUpFolder(string name)
     {
         var waiting = new List<string> { "/me/mailFolders?$top=100&includeHiddenFolders=false" };
         while (waiting.Count > 0)
@@ -108,6 +146,41 @@ public sealed class Mailbox
     public void Forward(string messageId, IReadOnlyList<string> to, string comment) => Writer.Forward(messageId, to, comment);
 
     public void MarkRead(string messageId) => Writer.MarkRead(messageId);
+}
+
+/// <summary>Mail folders' ids by display name (any case), as looked up (1.43.0). The watcher keeps one for as long as it
+/// runs, so a run doesn't walk the folder tree for each folder it reads; a single run has its own.</summary>
+public sealed class FolderIds
+{
+    private readonly Dictionary<string, string> ids = new(StringComparer.Ordinal);
+    private readonly Lock gate = new();
+
+    public string? Get(string name)
+    {
+        lock (gate)
+            return ids.GetValueOrDefault(name.ToLowerInvariant());
+    }
+
+    public void Set(string name, string id)
+    {
+        lock (gate)
+            ids[name.ToLowerInvariant()] = id;
+    }
+
+    public void Forget(string name)
+    {
+        lock (gate)
+            ids.Remove(name.ToLowerInvariant());
+    }
+
+    public int Count
+    {
+        get
+        {
+            lock (gate)
+                return ids.Count;
+        }
+    }
 }
 
 /// <summary>Not found (Python's LookupError): a folder, a queue number, an id.</summary>

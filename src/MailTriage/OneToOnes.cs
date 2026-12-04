@@ -279,11 +279,23 @@ public static partial class OneToOnePlanner
     private static string G(double x) => Py.G(x);
 
     /// <summary>The window a plan reads: from this week's Monday to a week past the last day ahead (to suggest).</summary>
-    private static (DateOnly Today, DateOnly First, DateOnly Last) Window(DateTime at, long ahead)
+    internal static (DateOnly Today, DateOnly First, DateOnly Last) Window(DateTime at, long ahead)
     {
         var today = DateOnly.FromDateTime(at);
         return (today, Monday(today), Monday(today.AddDays((int)ahead)).AddDays(14));
     }
+
+    /// <summary>How far ahead the 1:1s look (1.14.0): their own days_ahead, else the invites' window (months_ahead, when
+    /// set), not their days_ahead.</summary>
+    internal static long OneToOneAhead(Settings settings, DateTime at, long? daysAhead = null) =>
+        daysAhead is { } d and not 0 ? d : settings.OneToOnes!.DaysAhead is { } c and not 0 ? c : settings.Invites!.Days(at);
+
+    /// <summary>How far ahead the catch-ups look: their own days_ahead, else the 1:1s', else the invites' window.</summary>
+    internal static long CatchUpAhead(Settings settings, DateTime at, long? daysAhead = null) =>
+        daysAhead is { } d and not 0 ? d
+        : settings.CatchUps!.DaysAhead is { } c and not 0 ? c
+        : settings.OneToOnes?.DaysAhead is { } o and not 0 ? o
+        : settings.Invites!.Days(at);
 
     /// <summary>What to do with each 1:1 occurrence someone is off for (or, with when_double_booked, double-booked at).
     /// Reads only; changes nothing.</summary>
@@ -294,7 +306,7 @@ public static partial class OneToOnePlanner
         var zone = calendar.Zone();
         var config = settings.OneToOnes!;
         // 1.14.0: with no days_ahead of its own, the invites' window (months_ahead, when set), not their days_ahead
-        var ahead = daysAhead is { } d and not 0 ? d : config.DaysAhead is { } c and not 0 ? c : settings.Invites!.Days(at);
+        var ahead = OneToOneAhead(settings, at, daysAhead);
         var (today, first, last) = Window(at, ahead);
         var events = calendar.Events(first, last.DayNumber - first.DayNumber);
         var bank = BankHolidays(settings, events);
@@ -343,10 +355,7 @@ public static partial class OneToOnePlanner
         ledger ??= MoveLedger.Load(settings);
         var zone = calendar.Zone();
         var config = settings.CatchUps!;
-        var ahead = daysAhead is { } d and not 0 ? d
-            : config.DaysAhead is { } c and not 0 ? c
-            : settings.OneToOnes?.DaysAhead is { } o and not 0 ? o
-            : settings.Invites!.Days(at);
+        var ahead = CatchUpAhead(settings, at, daysAhead);
         var (today, first, last) = Window(at, ahead);
         var events = calendar.Events(first, last.DayNumber - first.DayNumber);
         var bank = BankHolidays(settings, events);
@@ -359,6 +368,9 @@ public static partial class OneToOnePlanner
         var unreadable = new List<string>();
         var watched = new List<string>();
         var output = new List<Decision>();
+        // 1.43.0: everyone whose leave the loop below reads, in one getSchedule (it was one each)
+        diaries.Prefetch(events.Where(m => InviteTriage.Times(m).Start > at && DateOnly.FromDateTime(InviteTriage.Times(m).Start) < today.AddDays((int)ahead))
+            .Select(m => CatchUpRules.Other(settings, m)?.Email).OfType<string>());
         foreach (var meeting in events)
         {
             var (start, _) = InviteTriage.Times(meeting);

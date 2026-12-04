@@ -132,6 +132,19 @@ public class FakeCalendar(List<JsonObject> items, Dictionary<string, List<(DateT
     /// <summary>Each free/busy-with-subjects read: (address, start, end).</summary>
     public List<(string Address, DateTime Start, DateTime End)> AskedItems { get; } = [];
 
+    /// <summary>Each read of several people at once (1.43.0): who was asked for. Each person is still in AskedItems.</summary>
+    public List<List<string>> Batches { get; } = [];
+
+    /// <summary>Several at once, as one getSchedule would (1.43.0): recorded, then each read as ScheduleItems reads one.</summary>
+    public Dictionary<string, List<ScheduleItem>?> ScheduleItemsFor(IReadOnlyList<string> addresses, DateTime start, DateTime end)
+    {
+        Batches.Add([.. addresses]);
+        var found = new Dictionary<string, List<ScheduleItem>?>(StringComparer.Ordinal);
+        foreach (var address in addresses.Distinct())
+            found[address] = ScheduleItems(address, start, end);
+        return found;
+    }
+
     public List<ScheduleItem>? ScheduleItems(string address, DateTime start, DateTime end)
     {
         AskedItems.Add((address, start, end));
