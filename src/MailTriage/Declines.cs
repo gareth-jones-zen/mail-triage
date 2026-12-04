@@ -118,22 +118,25 @@ public sealed class Declines
         if (!full.Has("startDateTime") || !full.Has("endDateTime"))
             return null;
         var (oldStart, oldEnd) = (Local(full.Get("startDateTime")), Local(full.Get("endDateTime")));
-        var series = full.Str("type") == "seriesMaster";
-        JsonObject? meeting;
+        // 1.42.1: the response's own type isn't to be trusted. A decline of one occurrence of a series reads "seriesMaster"
+        // there (4 Dec 2026, a fortnightly catch-up's 10:00 declined that morning): its event is the occurrence itself, an
+        // exception Exchange made when the answer was recorded. What the event is decides: the occurrence at the declined
+        // time (by its own id; by its series' id only when the response doesn't say series), else the whole series when the
+        // event is a series' master, else an occurrence that has moved since.
+        var zone = calendar.Zone();
+        var around = calendar.Between(Proposals.Aware(full.Get("startDateTime"), zone), Proposals.Aware(full.Get("endDateTime"), zone));
+        bool At(JsonObject x) => !x.Truthy("isCancelled") && InviteTriage.Times(x).Start == oldStart;
+        var meeting = around.FirstOrDefault(x => x.Str("id") == eventId && At(x));
+        if (meeting is null && full.Str("type") != "seriesMaster")
+            meeting = around.FirstOrDefault(x => x.Str("seriesMasterId") == eventId && At(x));
+        var series = meeting is null && (full.Str("type") == "seriesMaster" || around.Any(x => x.Str("seriesMasterId") == eventId));
         var movedSince = false;
         if (series)
             meeting = calendar.Events(DateOnly.FromDateTime(now), 42).Where(x => x.Str("seriesMasterId") == eventId && !x.Truthy("isCancelled")
                                                                                  && InviteTriage.Times(x).End > now)
                 .OrderBy(x => InviteTriage.Times(x).Start).FirstOrDefault();
-        else
-        {
-            var zone = calendar.Zone();
-            meeting = calendar.Between(Proposals.Aware(full.Get("startDateTime"), zone), Proposals.Aware(full.Get("endDateTime"), zone))
-                .FirstOrDefault(x => (x.Str("id") == eventId || x.Str("seriesMasterId") == eventId) && !x.Truthy("isCancelled")
-                                     && InviteTriage.Times(x).Start == oldStart);
-            if (meeting is null && Event(eventId) is { } now2 && !now2.Truthy("isCancelled") && InviteTriage.Times(now2).Start != oldStart)
-                (meeting, movedSince) = (now2, true);
-        }
+        else if (meeting is null && Event(eventId) is { } now2 && !now2.Truthy("isCancelled") && InviteTriage.Times(now2).Start != oldStart)
+            (meeting, movedSince) = (now2, true);
         if (meeting is null || Covered(meeting, decliner, name) is not { } cover)
             return null;
         var (person, g, catchUp, others) = cover;

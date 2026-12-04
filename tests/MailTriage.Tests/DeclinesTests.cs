@@ -114,6 +114,24 @@ public sealed class DeclinesTests : IDisposable
     }
 
     [Fact]
+    public void a_decline_of_one_occurrence_that_graph_calls_seriesMaster_still_moves_it()
+    {
+        // The real shape (4 Dec 2026): a fortnightly catch-up's occurrence declined that morning. Graph's response says
+        // type "seriesMaster", startDateTime that occurrence; its event is the occurrence, now an exception of the series.
+        now = new DateTime(2026, 11, 18, 9, 30, 0);
+        var config = Config();
+        var diary = OneToOneBase.Diary();
+        diary.First(e => e.Req("id") == "boss-11-18")["type"] = "exception";
+        calendar = new FakeCalendar(diary);
+        Response(who: "Pat Boss", address: Pat, eventId: "boss-11-18", subject: "Weekly 1-2-1 - Alex", start: "2026-11-18T10:00", end: "2026-11-18T10:30",
+            type: "seriesMaster", received: "2026-11-18T08:11:42Z");
+        Run(config);
+        Assert.Equal([("boss-11-18", At("2026-11-19", "10:00"), At("2026-11-19", "10:30"))], calendar.Moves);
+        Assert.Equal(["d1"], graph.Moved);
+        Assert.Equal("catch-up moved: declined", Assert.Single(Deleted(config)).Req("rule"));
+    }
+
+    [Fact]
     public void a_catch_up_decline_moves_it_with_its_entrys_note()
     {
         var config = Config();

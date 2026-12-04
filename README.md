@@ -1493,7 +1493,10 @@ response to triage like any other email (so other people's settings see no chang
 
 - **Which responses.** A meeting response in `[invites] proposals_folders` that says **Declined**, with or without a
   comment, and **proposes no new time** (a proposal is still `accept_proposals`', unchanged). A tentative isn't a
-  decline. The folder pass leaves a decline this handles to the same sweep that reads proposals.
+  decline. The folder pass leaves a decline this handles to the same sweep that reads proposals. **Which occurrence**
+  is read from the meeting the response points at, not from the response's own `type` (1.42.1): a decline of one
+  occurrence of a series can arrive marked `seriesMaster`, its meeting the occurrence itself (an exception Exchange makes
+  when the answer is recorded), and 1.42.0 took that for a decline of the whole series and left it.
 - **Which meetings.** One you organise that's one of your `[[one_to_one]]`s or a catch-up, where the person declining is
   the other person in it (rooms don't count). A group meeting, or one someone else organises, is untouched: its response
   is triaged as before. Only that occurrence, never the series.
