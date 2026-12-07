@@ -184,7 +184,7 @@ public sealed class FolderIds
 }
 
 /// <summary>Not found (Python's LookupError): a folder, a queue number, an id.</summary>
-public sealed class LookupException(string message) : Exception(message);
+public class LookupException(string message) : Exception(message);
 
 /// <summary>urllib.parse.urlencode, as Python quotes: spaces as "+", and only letters, digits and _.-~ left as they are.</summary>
 public static class Url

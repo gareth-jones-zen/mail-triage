@@ -113,14 +113,17 @@ public static class Restores
         };
     }
 
-    /// <summary>A record by its number in `deleted`, its id, or its email's internet message ID.</summary>
+    /// <summary>A record by its number in `deleted`, its id, or its email's internet message ID. 1.43.1: the reference is
+    /// read by Refs (trimmed; one that is none of those, nor even shaped like an id, is a BadReferenceException).</summary>
     public static Numbered Find(Settings settings, string reference)
     {
         var all = All(Load(settings));
-        return all.FirstOrDefault(x => x.N.ToString(System.Globalization.CultureInfo.InvariantCulture) == reference)
-               ?? all.FirstOrDefault(x => x.Id == reference)
-               ?? all.FirstOrDefault(x => x.Entry.Str("key") == reference)
-               ?? throw new LookupException($"Nothing in `mail-triage deleted` is {Py.ReprString(reference)}. Run `mail-triage deleted --all`.");
+        return Refs.Resolve(reference,
+            r => all.FirstOrDefault(x => x.N.ToString(System.Globalization.CultureInfo.InvariantCulture) == r)
+                 ?? all.FirstOrDefault(x => x.Id == r)
+                 ?? all.FirstOrDefault(x => x.Entry.Str("key") == r),
+            "a number or id from mail-triage deleted --all",
+            r => new LookupException($"Nothing in `mail-triage deleted` is {Py.ReprString(r)}. Run `mail-triage deleted --all`."), anyGraphId: false).Found!;
     }
 
     /// <summary>The emails in a folder (a well-known name: deleteditems, inbox) with this internet message ID.</summary>

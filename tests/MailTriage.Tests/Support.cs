@@ -243,3 +243,9 @@ public static class Make
 
     public static Action<string> Quiet => _ => { };
 }
+
+/// <summary>Ids shaped like Graph's (1.43.1): a reference that isn't a number or a known id must look like one.</summary>
+public static class TestIds
+{
+    public static string Graph(int n) => $"AAMkAGTestMessage-0000_0000-padding-padding-{n:D4}==";
+}

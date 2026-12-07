@@ -172,6 +172,10 @@ public static class Cli
             recorded: the next preview or --yes for it reads the event again, says if it went, and otherwise skips it
             (exit 1); --again sends it, once you've checked Outlook.
 
+            A reference (delete, resolve, keep, requeue, file, forward, handle, restore, invite, send-draft) is trimmed,
+            then it's a number or id from that command's list, or shaped like a Graph id; anything else is refused
+            (exit 2). Every reference is checked before the first write, so one bad one means nothing was sent.
+
             mail-triage watch              run now, then every every_minutes in working hours; what autostart runs
             mail-triage autostart on        the watcher at every logon, and now (off, restart, status)
 
@@ -494,6 +498,11 @@ public static class Cli
                     else
                         Triage.Clear(settings, log);
                 }
+            }
+            catch (BadReferenceException error)   // 1.43.1: not a reference at all: exit 2, as for every command that takes one
+            {
+                Print(host.Err, error.Message);
+                return 2;
             }
             catch (Exception error) when (error is LookupException or TimeoutException)
             {

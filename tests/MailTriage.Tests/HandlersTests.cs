@@ -311,14 +311,17 @@ public sealed class HandlersTests : IDisposable
     public void by_hand_by_graph_id_using_its_rule()
     {
         Answer((0, "draft queued", false));
-        var graph = new MessageGraph(new FakeGraph([Update(7)]));
+        var update = Update(7);
+        var id = TestIds.Graph(7);   // 1.43.1: an id that isn't queued must be shaped like a Graph id
+        update["id"] = id;
+        var graph = new MessageGraph(new FakeGraph([update]));
         var mailbox = new Mailbox(graph, WriteDoor.Live(graph).Mail);
-        Assert.Equal(0, Triage.HandleByHand(config, mailbox, new Handlers(config), "graph-7", null, lines.Add));
+        Assert.Equal(0, Triage.HandleByHand(config, mailbox, new Handlers(config), id, null, lines.Add));
         Assert.Equal("draft", Assert.Single(calls).Handler);
-        Assert.True(graph.Inner.Has("POST", "/me/messages/graph-7/move", new JsonObject { ["destinationId"] = "deleteditems" }));
+        Assert.True(graph.Inner.Has("POST", $"/me/messages/{id}/move", new JsonObject { ["destinationId"] = "deleteditems" }));
         Assert.Equal("handled by draft: draft queued", Assert.Single(Gone()).Str("did"));
         var none = Assert.Throws<LookupException>(() =>
-            Triage.HandleByHand(config, mailbox, new Handlers(config), "graph-8", null, lines.Add));
+            Triage.HandleByHand(config, mailbox, new Handlers(config), TestIds.Graph(8), null, lines.Add));
         Assert.Contains("name one with --handler", none.Message);
     }
 

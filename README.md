@@ -311,6 +311,36 @@ calls after** (11 in the watcher, which keeps the folder ids). What changed, and
   once and journalled as before, and nothing that may have reached Microsoft sent again. The Outlook cap of three
   requests in flight across the tools is M365Graph's, and nothing here reads in parallel.
 
+### References are checked before anything is sent (1.43.1)
+
+Every command that takes a reference (`delete`, `resolve`, `keep`, `requeue`, `file`, `forward`, `handle`, `restore`,
+`invite`, `send-draft`) reads it the same way, **and reads all of them before its first write**:
+
+- **It's trimmed**: spaces, tabs, carriage returns, line feeds and other control characters at either end go. Ids read
+  from a file with Windows line ends (`mail-triage delete $(cat ids.txt)`: bash splits on the line feed and leaves the
+  carriage return on each id) work as the ids they are.
+- **Then it's one of the command's own kinds**: a number from its list (`list`, `kept`, `deleted`, `drafts`) or an id
+  that list knows (a queued item's id, whatever its form; a record's id; a draft's short id).
+- **Anything else must be shaped like a Graph id** (only `A-Z a-z 0-9 - _ =`, at least 40 characters), and only
+  `delete`, `resolve`, `handle` and `send-draft` take an id their list doesn't know. An id is put into the request's
+  address as it is, never encoded, so nothing that would change the address gets that far.
+- **A reference that's none of those is refused, exit 2**: `'xyz' isn't a number from mail-triage list or a Graph id.
+  Nothing was sent.` (the first 24 characters of a long one). A number that isn't in the list, or a well-shaped id a
+  list-only command doesn't know, gets that command's own message as before (`Nothing in the queue is '7'. Run
+  mail-triage list.`).
+- **One bad reference stops the whole command**: `delete <id1> nonsense <id3>` deletes nothing, where it used to delete
+  the first and then fail. A preview (`--dry-run`, or a command without its `--yes`) refuses the same way.
+
+| | Before 1.43.1 | Now |
+|---|---|---|
+| `delete "<id>\r"` | The first email marked read, then Graph 400 "Invalid URL" and a page of HTML | Deleted |
+| `delete 3 xyz` | A 400 from Graph for `xyz` | Refused: nothing sent, exit 2 |
+| `delete <id1> <bad> <id3>` | `id1` deleted, then the failure | Refused: nothing sent, exit 2 |
+| `keep xyz`, `requeue xyz` | "LookupError: Nothing in the queue is 'xyz'", exit 1 | Refused, exit 2 |
+
+A well-shaped id that isn't in the mailbox is still Graph's own 404. The event ids `move`, `respond`, `cancel` and the
+`series` commands take aren't read this way.
+
 ## Meeting invites
 
 With an `[invites]` section, each run also looks at your calendar for the next `days_ahead` days and

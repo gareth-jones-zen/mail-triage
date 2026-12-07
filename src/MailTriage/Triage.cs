@@ -600,27 +600,26 @@ public static class Triage
     public static List<JsonObject> Pick(Settings settings, IEnumerable<string> refs)
     {
         var items = Queue(settings);
-        var found = new List<JsonObject>();
-        foreach (var r in refs)
-        {
-            var item = items.FirstOrDefault(i => (i.Has("n") ? Py.Str(i.Get("n")) : "None") == r || i.Str("id") == r)
-                       ?? throw new LookupException($"Nothing in the queue is {Py.ReprString(r)}. Run `mail-triage list`.");
-            found.Add(item);
-        }
-        return found;
+        return Resolve(items, refs, anyGraphId: false).Select(r => r.Found!).ToList();
     }
+
+    /// <summary>1.43.1: every reference read by Refs, all of them before the caller writes anything: trimmed, then an item
+    /// of this queue by its number or id (Found), or, with anyGraphId, a string shaped like a Graph id (Found null).</summary>
+    private static List<(string Ref, JsonObject? Found)> Resolve(List<JsonObject> queue, IEnumerable<string> refs, bool anyGraphId) =>
+        Refs.Resolve(refs, r => queue.FirstOrDefault(i => (i.Has("n") ? Py.Str(i.Get("n")) : "None") == r || i.Str("id") == r),
+            Refs.QueueOrGraphId, r => new LookupException($"Nothing in the queue is {Py.ReprString(r)}. Run `mail-triage list`."), anyGraphId);
 
     private static string? TypeOf(JsonObject? item) => item?.Str("type");
 
     /// <summary>Delete emails from the queue (by number or id), or any email by its Graph id.</summary>
     public static int Delete(Settings settings, Mailbox? mailbox, IReadOnlyList<string> refs, Action<string> log)
     {
+        var queue = Queue(settings);
         var items = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
-        foreach (var i in Queue(settings))
+        foreach (var i in queue)
             items[i.Req("id")] = i;
-        var ids = new List<string>();
-        foreach (var r in refs)
-            ids.Add(PyStr.IsDigit(r) && r.Length < 6 ? Pick(settings, [r])[0].Req("id") : r);
+        // 1.43.1: every reference is read (Refs) before anything is sent, so one bad one stops the command with nothing changed.
+        var ids = Resolve(queue, refs, anyGraphId: true).Select(r => r.Found?.Req("id") ?? r.Ref).ToList();
         var invites = ids.Where(i => TypeOf(items.GetValueOrDefault(i)) == "invite").Select(i => items[i].Fmt("subject")).ToList();
         if (invites.Count > 0)
             throw new LookupException($"{invites[0]} is an invite, not an email: answer it with `mail-triage invite decline <n>`.");
@@ -685,8 +684,7 @@ public static class Triage
     /// Returns 0 handled (or to try again later), 1 if the handler failed.</summary>
     public static int HandleByHand(Settings settings, Mailbox mailbox, Handlers handlers, string reference, string? handlerName, Action<string> log)
     {
-        var item = PyStr.IsDigit(reference) && reference.Length < 6 ? Pick(settings, [reference])[0]
-            : Queue(settings).FirstOrDefault(i => i.Str("id") == reference);
+        (reference, var item) = Resolve(Queue(settings), [reference], anyGraphId: true)[0];   // 1.43.1: trimmed and checked first
         if (TypeOf(item) is "invite" or "one-to-one" or "double-booking" or "own-meeting")
             throw new LookupException($"{item!.Fmt("subject")} is a meeting, not an email.");
         if (TypeOf(item) == Notes.Type)

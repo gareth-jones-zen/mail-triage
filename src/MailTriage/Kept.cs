@@ -55,14 +55,17 @@ public static class Kept
     }
 
     /// <summary>A kept record by its number in `kept`, or its item's id (the Graph id `list` and `keep` use) or key
-    /// (internet message ID); the latest if the same item was kept more than once. Throws LookupException.</summary>
+    /// (internet message ID); the latest if the same item was kept more than once. Throws LookupException: for a
+    /// reference that isn't any of those nor shaped like a Graph id, a BadReferenceException (1.43.1: Refs).</summary>
     public static Record Find(Settings settings, string reference)
     {
         var all = All(settings);
-        return all.LastOrDefault(r => r.N.ToString(CultureInfo.InvariantCulture) == reference)
-               ?? all.LastOrDefault(r => r.Item.Str("id") == reference)
-               ?? all.LastOrDefault(r => r.Item.Str("key") == reference)
-               ?? throw new LookupException($"Nothing kept is {Py.ReprString(reference)}. Run `mail-triage kept`.");
+        return Refs.Resolve(reference,
+            r => all.LastOrDefault(k => k.N.ToString(CultureInfo.InvariantCulture) == r)
+                 ?? all.LastOrDefault(k => k.Item.Str("id") == r)
+                 ?? all.LastOrDefault(k => k.Item.Str("key") == r),
+            "a number from mail-triage kept or a Graph id",
+            r => new LookupException($"Nothing kept is {Py.ReprString(r)}. Run `mail-triage kept`."), anyGraphId: false).Found!;
     }
 
     /// <summary>`requeue`: puts kept items back on the queue as they were (every field, the recommendation included), at the

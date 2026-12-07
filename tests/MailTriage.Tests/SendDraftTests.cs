@@ -298,13 +298,16 @@ public sealed partial class SendDraftTests : IDisposable
     public void The_same_draft_is_never_sent_twice()
     {
         ReplyAll();
-        var shortId = SendDrafts.ShortId("d1");
+        var id = TestIds.Graph(1);   // 1.43.1: a draft taken by its Graph id needs one shaped like Graph's
+        graph.Find("d1")!["id"] = id;
+        graph.AttachmentsOf[id] = graph.AttachmentsOf["d1"];
+        var shortId = SendDrafts.ShortId(id);
         var seen = Seen(Cli("send-draft", "1").Out);
         Assert.Equal(0, Cli("send-draft", shortId, "--yes", "--seen", seen).Code);
         var (code, output) = Cli("send-draft", shortId, "--yes", "--seen", seen);
         Assert.Equal(0, code);
         Assert.Contains("\"RE: Migration plan\" was sent on 2026-11-27 15:00:00: nothing to do.", output);
-        Assert.Equal(0, Cli("send-draft", "d1", "--yes", "--seen", seen).Code);   // by Graph id too: nothing to do
+        Assert.Equal(0, Cli("send-draft", id + "\r", "--yes", "--seen", seen).Code);   // by Graph id too (a stray carriage return trimmed): nothing to do
         Assert.Single(graph.Sends);
     }
 
@@ -388,7 +391,8 @@ public sealed partial class SendDraftTests : IDisposable
     [InlineData("too many", "more than max_recipients (50)")]
     public void Each_refusal_sends_nothing(string what, string said)
     {
-        var d = AddDraft("d1", "A question", ["sam@example.com"]);
+        var byId = what is "not in Drafts" or "not a draft";   // these two are taken by Graph id (1.43.1: shaped like one)
+        var d = AddDraft(byId ? TestIds.Graph(1) : "d1", "A question", ["sam@example.com"]);
         switch (what)
         {
             case "not in Drafts": d["parentFolderId"] = "inbox-id"; break;
@@ -401,7 +405,7 @@ public sealed partial class SendDraftTests : IDisposable
             case "other from": d["from"]!["emailAddress"]!["address"] = "boss@example.com"; break;
             case "too many": d["toRecipients"] = Recipients(Enumerable.Range(1, 51).Select(i => $"p{i}@example.com").ToArray()); break;
         }
-        var reference = what is "not in Drafts" or "not a draft" ? "d1" : "1";
+        var reference = byId ? TestIds.Graph(1) : "1";
         foreach (var args in new[] { new[] { "send-draft", reference }, ["send-draft", reference, "--yes", "--seen", "000000000000"] })
         {
             var (code, output) = Cli(args);

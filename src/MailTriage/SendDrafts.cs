@@ -604,6 +604,8 @@ public static class SendDrafts
             var found = DraftsFolder(c, "id").FirstOrDefault(m => ShortId(m.Req("id")) == reference);
             return found is null ? (null, null, $"No draft has the id {reference}: run `mail-triage drafts --all`.") : (found.Req("id"), reference, null);
         }
+        if (!Refs.LooksLikeGraphId(reference))   // 1.43.1: nothing else goes into a request address
+            throw Refs.Refused(reference, "a number or id from mail-triage drafts, or a Graph id");
         return (reference, state.ContainsKey(ShortId(reference)) ? ShortId(reference) : null, null);
     }
 
@@ -679,7 +681,7 @@ public static class SendDrafts
         var yes = args.Flag("--yes");
         if (yes && args.Value("--seen") is null)
         {
-            Err($"--yes needs --seen with the fingerprint its preview printed: run `mail-triage send-draft {args.Positional[0]}` first. Nothing sent.");
+            Err($"--yes needs --seen with the fingerprint its preview printed: run `mail-triage send-draft {Refs.Clean(args.Positional[0])}` first. Nothing sent.");
             return 2;
         }
         if (!yes)
@@ -692,11 +694,20 @@ public static class SendDrafts
     {
         void Out(string text) => host.Out.WriteLine(Py.Lines(text));
         void Err(string text) => host.Err.WriteLine(Py.Lines(text));
-        var reference = args.Positional[0];
+        var reference = Refs.Clean(args.Positional[0]);   // 1.43.1: trimmed, and checked before anything is read or sent
         var yes = args.Flag("--yes");
         var c = new Context(settings, graph);
         var state = LoadState(settings);
-        var (id, shortId, missing) = Resolve(c, state, reference);
+        string? id, shortId, missing;
+        try
+        {
+            (id, shortId, missing) = Resolve(c, state, reference);
+        }
+        catch (BadReferenceException error)
+        {
+            Err(error.Message);
+            return 2;
+        }
         if (missing is not null)
         {
             Err(missing + " Nothing sent.");
