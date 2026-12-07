@@ -3,14 +3,11 @@ using PyCompat;
 
 namespace MailTriage.Tests;
 
-/// <summary>A temporary folder with a settings file in it, removed afterwards.</summary>
+/// <summary>A temporary folder with a settings file in it, removed afterwards (a folder of the run's, from the shared
+/// TestTemp, so the end of the run takes anything this misses).</summary>
 public sealed class TempDir : IDisposable
 {
-    public TempDir()
-    {
-        Path = PyPath.Resolve(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mail-triage-tests", Guid.NewGuid().ToString("N")));
-        Directory.CreateDirectory(Path);
-    }
+    public TempDir() => Path = PyPath.Resolve(TestTemp.NewFolder());
 
     public string Path { get; }
 
@@ -24,16 +21,7 @@ public sealed class TempDir : IDisposable
 
     public Settings Settings(string text, string name = "config.toml") => MailTriage.Settings.Load(Write(name, text));
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(Path, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(Path);
 }
 
 /// <summary>The Python tests' FakeGraph: one folder tree (Inbox > Triage), the messages in it, and a digest body.</summary>
