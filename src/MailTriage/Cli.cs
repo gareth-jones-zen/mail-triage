@@ -660,9 +660,13 @@ public static class Cli
     /// <summary>Handlers run only when the run may write: a handler writes outside the write door.</summary>
     /// <para>1.43.0: the done line comes last, after Sent Items, with how long the whole run took and how many Graph calls it
     /// made (when the Graph counts them).</para>
-    internal static RunReport RunWith(Settings settings, IGraph graph, WriteDoor door, bool dryRun, Action<string> log, FolderIds? folders = null)
+    /// <para>1.43.2: "took" is the run's time awake (background-tools-lib's AwakeClock), with ", plus 35 h 31 min asleep"
+    /// on the end when the machine slept during it: on 6 Dec 2026 a run frozen by a weekend's sleep logged "took
+    /// 127908.8s". timer stands in for the clock (tests): the run's time awake and asleep when it ends.</para>
+    internal static RunReport RunWith(Settings settings, IGraph graph, WriteDoor door, bool dryRun, Action<string> log, FolderIds? folders = null,
+        Func<(TimeSpan Awake, TimeSpan Asleep)>? timer = null)
     {
-        var started = System.Diagnostics.Stopwatch.StartNew();
+        using var clock = timer is null ? AwakeClock.StartNew() : null;
         var callsBefore = (graph as IGraphCalls)?.Calls;
         var mailbox = new Mailbox(graph, door.Mail, dryRun) { Folders = folders };
         var report = Triage.Run(settings, mailbox, settings.Invites is null ? null : new Calendar(graph, door.Calendar), dryRun, log,
@@ -678,14 +682,16 @@ public static class Cli
                 log($"sent: failed: {error.GetType().Name}: {error.Message}");   // Sent Items never stops the triage run
             }
         }
-        log(report.Done + Took(started.Elapsed, (graph as IGraphCalls)?.Calls - callsBefore));
+        var (awake, asleep) = timer?.Invoke() ?? (clock!.Elapsed, clock.Asleep);
+        log(report.Done + Took(awake, (graph as IGraphCalls)?.Calls - callsBefore, AwakeClock.AsleepNote(asleep)));
         return report;
     }
 
-    /// <summary>"; took 6.2s, 14 Graph calls" for the done line (1.43.0); without a count, just the time.</summary>
-    internal static string Took(TimeSpan elapsed, long? calls) =>
+    /// <summary>"; took 6.2s, 14 Graph calls" for the done line (1.43.0); without a count, just the time. asleep is
+    /// AwakeClock's note, last so the number keeps its place: "; took 12.4s, 15 Graph calls, plus 35 h 31 min asleep" (1.43.2).</summary>
+    internal static string Took(TimeSpan elapsed, long? calls, string asleep = "") =>
         $"; took {elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}s"
-        + (calls is { } n ? $", {n} Graph call{(n == 1 ? "" : "s")}" : "");
+        + (calls is { } n ? $", {n} Graph call{(n == 1 ? "" : "s")}" : "") + asleep;
 
     private static RunReport RunOnce(Settings settings, IGraph graph, Args args, Action<string> log, bool dryRun, FolderIds? folders = null) =>
         RunWith(settings, graph, Door(args, graph, args.Writes, settings), dryRun, log, folders);

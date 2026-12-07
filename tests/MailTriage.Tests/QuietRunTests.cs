@@ -201,6 +201,28 @@ public sealed class QuietRunTests : IDisposable
         Assert.Equal("; took 6.2s, 1 Graph call", Cli.Took(TimeSpan.FromSeconds(6.24), 1));
         Assert.Equal("; took 0.0s", Cli.Took(TimeSpan.Zero, null));
     }
+
+    [Fact]
+    public void the_done_line_is_timed_awake_and_says_when_the_machine_slept_during_the_run()
+    {
+        // 1.43.2: on 6 Dec 2026 a run frozen by a weekend's sleep logged "took 127908.8s, 15 Graph calls".
+        var config = Config();
+        using (Clock.Use(new FixedTime(now, TimeZoneInfo.Utc)))
+            Cli.RunWith(config, graph, WriteDoor.Refusing(), true, log.Add,
+                timer: () => (TimeSpan.FromSeconds(12.4), new TimeSpan(35, 31, 36)));
+        Assert.EndsWith($"; took 12.4s, {graph.Calls} Graph calls, plus 35 h 31 min asleep", log[^1]);
+
+        // No sleep: the line is as it was, to the character.
+        log.Clear();
+        var before = graph.Calls;
+        using (Clock.Use(new FixedTime(now, TimeZoneInfo.Utc)))
+            Cli.RunWith(config, graph, WriteDoor.Refusing(), true, log.Add, timer: () => (TimeSpan.FromSeconds(6.24), TimeSpan.Zero));
+        Assert.EndsWith($"; took 6.2s, {graph.Calls - before} Graph calls", log[^1]);
+        Assert.DoesNotContain("asleep", log[^1]);
+
+        Assert.Equal("; took 12.4s, 15 Graph calls, plus 35 h 31 min asleep", Cli.Took(TimeSpan.FromSeconds(12.4), 15, ", plus 35 h 31 min asleep"));
+        Assert.Equal("; took 3.0s, plus 40 s asleep", Cli.Took(TimeSpan.FromSeconds(3), null, WinBackground.AwakeClock.AsleepNote(TimeSpan.FromSeconds(40))));
+    }
 }
 
 /// <summary>1.43.0: the real Graph's calls are counted, a page at a time, and its notices go to the log.</summary>

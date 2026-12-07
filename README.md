@@ -311,6 +311,26 @@ calls after** (11 in the watcher, which keeps the folder ids). What changed, and
   once and journalled as before, and nothing that may have reached Microsoft sent again. The Outlook cap of three
   requests in flight across the tools is M365Graph's, and nothing here reads in parallel.
 
+### Time awake in the done line, and a fresh token after a 401 (1.43.2)
+
+From background-tools-lib's changes of 7 Dec 2026. Nothing in the settings changes.
+
+- **"took" is the run's time awake.** On 6 Dec 2026 a run frozen by a weekend's sleep logged `took 127908.8s, 15 Graph
+  calls`: the stopwatch counted the 35 hours asleep. The done line is now timed with the library's `AwakeClock`, and a
+  run the machine slept through says so on the end: `done: …; took 12.4s, 15 Graph calls, plus 35 h 31 min asleep`. The
+  number after "took" keeps its place and format; with no sleep the line is exactly as before. A line with "asleep" in
+  it is approximate (up to 15 s of each sleep counts as awake): leave it out of timings.
+- **A 401 gets one fresh token and one more send.** A token is checked and then used, and a run suspended between the
+  two woke and sent one hours expired (`run failed: … Graph 401 … "Invalid token lifetime."`, 20 Nov 2026 here). Now
+  M365Graph drops the held token, asks for a new one silently and sends the same request once more, logged as
+  `graph: Graph 401 (InvalidAuthenticationToken: Invalid token lifetime.): token renewed, sending again`. Once per
+  call, for any method (a 401 is a refusal before any service sees the request); if no new token can be had, or the
+  second send is also a 401, the first 401 fails the run as before. It never opens a browser, and **a write that got a
+  5xx or lost its answer is still never sent again.**
+- **An address with a control character in it is refused before anything is sent** (the library's half of 1.43.1's
+  fix): `The Graph address has a control character (U+000D) at position N: nothing was sent.` References are already
+  trimmed and checked here, so this is the backstop.
+
 ### References are checked before anything is sent (1.43.1)
 
 Every command that takes a reference (`delete`, `resolve`, `keep`, `requeue`, `file`, `forward`, `handle`, `restore`,
