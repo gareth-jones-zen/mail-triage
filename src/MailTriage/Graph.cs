@@ -26,6 +26,44 @@ public interface IGraph
     /// (a sign-in would be needed), or null when it can't be told (a fake, or the check itself failed). Never opens a
     /// browser and calls nothing on Graph.</summary>
     bool? Granted(IReadOnlyList<string> scopes) => null;
+
+    /// <summary>Several GETs at once (1.44.0, `threads`): Graph's /$batch through M365Graph's BatchGetAsync, which keeps to
+    /// the Outlook cap, splits into calls of up to 20 and retries a 429 or 5xx per request after its Retry-After. One
+    /// answer per url, in order; a request still failing after its tries comes back as it came (its status and body),
+    /// never thrown here. GET only, so nothing in it can be applied twice. A fake Graph gets this default: each url read
+    /// through Request in turn, a GraphRequestException kept as that url's answer.</summary>
+    IReadOnlyList<GraphBatchResponse> BatchGet(IReadOnlyList<string> urls, IReadOnlyList<string>? scopes = null,
+        IReadOnlyDictionary<string, string>? headers = null)
+    {
+        var answers = new List<GraphBatchResponse>(urls.Count);
+        foreach (var url in urls)
+        {
+            try
+            {
+                answers.Add(new GraphBatchResponse(url, System.Net.HttpStatusCode.OK, Request(url, "GET", null, scopes, headers)));
+            }
+            catch (GraphRequestException error)
+            {
+                answers.Add(new GraphBatchResponse(url, error.Status, ErrorBody(error.Body)) { RetryAfter = error.RetryAfter });
+            }
+        }
+        return answers;
+    }
+
+    /// <summary>A refusal's body as JSON when it is JSON, else as text (null for none).</summary>
+    private static JsonNode? ErrorBody(string body)
+    {
+        if (string.IsNullOrEmpty(body))
+            return null;
+        try
+        {
+            return JsonNode.Parse(body);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return JsonValue.Create(body);
+        }
+    }
 }
 
 /// <summary>How many requests a Graph has sent (1.43.0): each request, and each page of a paged read; a retry isn't
@@ -63,6 +101,11 @@ public sealed class ReadOnlyGraph(IGraph inner) : IGraph
         throw new WriteRefusedException($"{method} {url}");
 
     public bool? Granted(IReadOnlyList<string> scopes) => inner.Granted(scopes);
+
+    /// <summary>GETs only, so a batch passes the fence as it is.</summary>
+    public IReadOnlyList<GraphBatchResponse> BatchGet(IReadOnlyList<string> urls, IReadOnlyList<string>? scopes = null,
+        IReadOnlyDictionary<string, string>? headers = null) =>
+        inner.BatchGet(urls, scopes, headers);
 }
 
 /// <summary>The real Graph, through background-tools-lib's M365Graph (the shared sign-in, timeouts, retries, IPv4
@@ -142,6 +185,29 @@ public sealed class M365GraphAdapter : IGraph, IGraphCalls
     {
         Interlocked.Increment(ref calls);
         return request(url, new HttpMethod(method), body, scopes, headers, GraphRetryPolicy.Write).GetAwaiter().GetResult();
+    }
+
+    /// <summary>Through M365Graph's BatchGetAsync (1.44.0): each request in a batch counts as a call. Without a client (the
+    /// test transport), each url is read through request in turn.</summary>
+    public IReadOnlyList<GraphBatchResponse> BatchGet(IReadOnlyList<string> urls, IReadOnlyList<string>? scopes = null,
+        IReadOnlyDictionary<string, string>? headers = null)
+    {
+        if (urls.Count == 0)
+            return [];
+        if (Client is null)
+            return ((IGraph)new Unbatched(this)).BatchGet(urls, scopes, headers);
+        Interlocked.Add(ref calls, urls.Count);
+        return Client.BatchGetAsync(urls, scopes, headers).GetAwaiter().GetResult();
+    }
+
+    /// <summary>The adapter with IGraph's default BatchGet (a request each).</summary>
+    private sealed class Unbatched(M365GraphAdapter inner) : IGraph
+    {
+        public JsonObject Request(string url, string method = "GET", JsonNode? body = null, IReadOnlyList<string>? scopes = null,
+            IReadOnlyDictionary<string, string>? headers = null) => inner.Request(url, method, body, scopes, headers);
+
+        public IEnumerable<JsonObject> Pages(string url, IReadOnlyList<string>? scopes = null, IReadOnlyDictionary<string, string>? headers = null) =>
+            inner.Pages(url, scopes, headers);
     }
 
     /// <summary>A silent token request (interactive false): never a browser; nothing is sent to Graph with it.</summary>

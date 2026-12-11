@@ -176,6 +176,14 @@ public static class Cli
             then it's a number or id from that command's list, or shaped like a Graph id; anything else is refused
             (exit 2). Every reference is checked before the first write, so one bad one means nothing was sent.
 
+            mail-triage threads --waiting-on them [--json | --out FILE] [--min-days N] [--max-days N]
+                                            your own emails with no reply after N working days ([threads]
+                                            min_working_days, default 3) up to max_working_days (default 15) back: one
+                                            per conversation, each with who was asked, its new text, the ask signals,
+                                            whether a reply has landed (from them or someone else) and what each person
+                                            has sent you since; reads only, never writes to the mailbox; --max-days (up
+                                            to 60) for a one-off backtest; --waiting-on me isn't built yet
+
             mail-triage watch              run now, then every every_minutes in working hours; what autostart runs
             mail-triage autostart on        the watcher at every logon, and now (off, restart, status)
 
@@ -186,7 +194,7 @@ public static class Cli
     private static readonly string[] Commands =
         ["config", "sign-in", "run", "list", "delete", "resolve", "keep", "clear", "watch", "deleted", "summary", "raised", "which", "invite", "file",
          "move", "hold", "send-invite", "respond", "cancel", "sent", "leave", "one-to-ones", "double-bookings", "days-off", "autostart", "handle", "forward", "restore",
-         "kept", "requeue", "drafts", "send-draft", "series", "series-end", "series-change"];
+         "kept", "requeue", "drafts", "send-draft", "series", "series-end", "series-change", "threads"];
 
     /// <summary>The parsed command line.</summary>
     internal sealed class Args
@@ -234,6 +242,7 @@ public static class Cli
         ["sent"] = (["--yes"], []),
         ["drafts"] = (["--all", "--json"], []),
         ["send-draft"] = (["--yes", "--full"], ["--seen"]),
+        ["threads"] = (["--json"], ["--waiting-on", "--out", "--min-days", "--max-days"]),
     };
 
     internal static Args Parse(string[] argv)
@@ -394,7 +403,11 @@ public static class Cli
                 Count(0, 0, "");
                 break;
         }
-        foreach (var name in new[] { "--days", "--check" })
+        if (a.Command == "threads" && a.Value("--waiting-on") is { } on && on is not ("them" or "me"))
+            throw new UsageException($"argument --waiting-on: invalid choice: {Py.ReprString(on)} (choose from 'them', 'me')");
+        if (a.Command == "threads" && a.Flag("--json") && a.Value("--out") is not null)
+            throw new UsageException("argument --out: not allowed with argument --json");
+        foreach (var name in new[] { "--days", "--check", "--min-days", "--max-days" })
             if (a.Value(name) is { } days && !long.TryParse(days, out _))
                 throw new UsageException($"argument {name}: invalid int value: {Py.ReprString(days)}");
         return a;
@@ -532,6 +545,8 @@ public static class Cli
                 return 0;
             }
             var graph = host.Graph(settings, scheduled ? false : null);
+            if (args.Command == "threads")   // 1.44.0: reads only, without the run lock
+                return ThreadsCommand(args, settings, graph, host);
             if (args.Command == "one-to-ones")
                 return OneToOnesCommand(args, settings, graph, host);
             if (args.Command == "double-bookings")
@@ -1305,6 +1320,78 @@ public static class Cli
                 Print(host.Out, "(Journalled, not sent: Sent Items is unchanged, and the next run starts from the same place.)");
             return 0;
         }
+    }
+
+    /// <summary>`threads --waiting-on them` (1.44.0): see <see cref="Threads"/>. Reads only, so no run lock and no write door;
+    /// the read runs inside Settle, so a 429 (or a lost network) just after a wake is tried again quietly. Log lines go to
+    /// the log file only, so --json's output is the JSON alone. settle stands in for the wake source and waits (tests).</summary>
+    internal static int ThreadsCommand(Args args, Settings settings, IGraph graph, CliHost host, SettleOptions? settle = null)
+    {
+        if (args.Value("--waiting-on") == "me")
+        {
+            Print(host.Err, "--waiting-on me (asks others are waiting on you for) isn't built yet: only --waiting-on them.");
+            return 2;
+        }
+        int Days(string name, int fallback) =>
+            args.Value(name) is { } text ? int.Parse(text, System.Globalization.CultureInfo.InvariantCulture) : fallback;
+        var min = Days("--min-days", settings.Threads.MinWorkingDays);
+        var max = Days("--max-days", Math.Max(settings.Threads.MaxWorkingDays, min));
+        if (min < 1 || max < min || max > ThreadsSettings.MostBacktestDays)
+        {
+            Print(host.Err, $"--min-days and --max-days are working days: at least 1, min no more than max, max at most {ThreadsSettings.MostBacktestDays}.");
+            return 2;
+        }
+        var log = Logger.Create(settings.LogFile);
+        using var clock = AwakeClock.StartNew();
+        var callsBefore = (graph as IGraphCalls)?.Calls;
+        ThreadsResult result;
+        try
+        {
+            result = Settle.Run(() => Threads.Find(settings, graph, Clock.Now, min, max, log), log, settle ?? new SettleOptions { What = "threads read" });
+        }
+        catch (SignInNeededException error)
+        {
+            log($"threads: sign-in needed: {error.Message}{Settle.Note(error)}");
+            Print(host.Err, $"sign-in needed: {error.Message}");
+            return 1;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            log($"threads: failed: {FailureText.Line(error)}{Settle.Note(error)}");
+            Print(host.Err, $"threads: failed: {FailureText.Line(error)}{Settle.Note(error)}");
+            return 1;
+        }
+        var calls = (graph as IGraphCalls)?.Calls - callsBefore;
+        var json = Threads.Json(result, clock.Elapsed.TotalSeconds, calls);
+        var replied = result.Candidates.Count(c => c.Replied || c.RepliedByOther);
+        var line = $"{result.Candidates.Count} ask{(result.Candidates.Count == 1 ? "" : "s")} of yours quiet {min}-{max} working days "
+                   + $"(sent {PyTime.Strftime(result.From, "%d %b")} to {PyTime.Strftime(result.To, "%d %b")}), {replied} since replied, "
+                   + $"from {result.SentRead} sent in {result.Conversations} conversations";
+        log($"threads: {line}{Took(clock.Elapsed, calls, AwakeClock.AsleepNote(clock.Asleep))}");
+        if (args.Flag("--json"))
+        {
+            Print(host.Out, PyJson.Dump(json, 2, false));
+            return 0;
+        }
+        if (args.Value("--out") is { } outFile)
+        {
+            var full = PyPath.Resolve(outFile);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllText(full, PyJson.Dump(json, 2, false) + "\n", new System.Text.UTF8Encoding(false));
+            Print(host.Out, $"{line}. Written to {full}{Took(clock.Elapsed, calls)}.");
+            return 0;
+        }
+        foreach (var c in result.Candidates)
+        {
+            var who = string.Join(", ", c.To.Select(p => p.Name));
+            var state = c.Replied ? "replied" : c.RepliedByOther ? "replied by someone else" : $"{c.QuietWorkingDays} working days quiet";
+            var flags = c.Sensitive is not null ? $"  ({c.Sensitive}: text withheld)" : "";
+            Print(host.Out, $"  {PyTime.Strftime(TimeZoneInfo.ConvertTimeFromUtc(c.SentUtc, Clock.Provider.LocalTimeZone), "%a %d %b")}  {who}: "
+                            + $"{c.Subject}  [{string.Join(", ", c.Signals)}]  {state}{flags}");
+        }
+        var left = result.Excluded.Count == 0 ? "nothing" : string.Join(", ", result.Excluded.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => $"{e.Value} {e.Key}"));
+        Print(host.Out, $"{line}; left out: {left}{(result.DaysOffRead ? "" : "; days off unknown (weekends only)")}{Took(clock.Elapsed, calls)}.");
+        return 0;
     }
 
     /// <summary>A preview: each weekday from today, what [leave]'s shared rules make of it. It only reads.</summary>

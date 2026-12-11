@@ -559,6 +559,9 @@ public sealed class Settings
     /// <summary>[send_draft] (1.36.0). Never null.</summary>
     public SendDraftSettings SendDraft { get; set; } = new();
 
+    /// <summary>[threads] (1.44.0): what `threads --waiting-on them` counts as an ask. Never null.</summary>
+    public ThreadsSettings Threads { get; set; } = new();
+
     /// <summary>The shared activity journal (1.33.0, background-tools-lib's ActivityJournal): one JSON line for each thing
     /// mail-triage did, for "while you were away". Null (the default, no journal_file) writes none. Not --journal, which
     /// is where `--writes journal` records the writes it didn't send.</summary>
@@ -658,7 +661,7 @@ public sealed class Settings
         "invite_rule", "movable_block", "one_to_ones", "one_to_one", "groups", "double_bookings", "double_booking_rule", "schedule", "leave",
         "calendar_months_ahead", "sent", "sent_file", "hold", "sent_invites_file", "unconfirmed_file", "catch_ups", "catch_up_skip", "catch_up",
         "notes", "note_rule", "notes_file", "kept_file", "journal_file", "sent_drafts_file", "send_draft",
-        "settle_minutes", "series", "moves_file",
+        "settle_minutes", "series", "moves_file", "threads",
     ];
 
     /// <summary>~ and %VARIABLES% expanded, with the variables given (the base's [paths], then the environment).</summary>
@@ -1143,6 +1146,7 @@ public sealed class Settings
         ReadNotes(raw, full, settings);
         ReadSendDraft(raw, full, settings);
         ReadSeries(raw, full, settings);
+        settings.Threads = ThreadsSettings.Read(raw, full);
         if (settings.Folders.Count == 0 && settings.Invites is null)
             throw new SettingsException($"{full} names no [[folder]] to triage, and no [invites].");
         return settings;

@@ -22,6 +22,7 @@ mail-triage drafts       # your Drafts folder, numbered; `send-draft <n>` previe
 mail-triage deleted      # what the rules deleted since you last cleared the queue, by rule, numbered
 mail-triage restore 7    # one of those back to the Inbox: a preview; --yes to move it (1.32.0)
 mail-triage summary      # one line for a session briefing: what's queued and deleted (--json: the counts)
+mail-triage threads --waiting-on them --json   # your own emails with no reply after 3 working days; reads only (1.44.0)
 ```
 
 It works on Microsoft 365 mail through Microsoft Graph, and runs on Windows (x64).
@@ -947,6 +948,139 @@ under [The queue file](#the-queue-file).
 UTC), `to`, `cc` and `bcc` (counts), `external` (count), `attachments` (count, inline ones included), `kind` (`new`,
 `reply`, `reply-all`, `forward`, `can't tell`), `sendable`, `why_not` (null, or why it can't be sent) and `state`
 (null, or `sending`, `sent`, `unconfirmed` from `sent_drafts_file`).
+
+## Asks still waiting: `threads --waiting-on them` (1.44.0)
+
+**Your own emails that asked someone for something and have had no reply for N working days**, one per conversation,
+for a program to turn into proposed waiting-fors (the right-hand kit's quiet-threads pack joins them with teams-post's
+`quiet`). It **only reads**: Sent Items, the conversations, your calendar and the directory. Nothing is written to the
+mailbox, nothing is sent, and nothing is stored; there's no run lock.
+
+```
+mail-triage threads --waiting-on them            # a line per ask, then the counts
+mail-triage threads --waiting-on them --json     # the JSON below, on its own
+mail-triage threads --waiting-on them --out FILE # the JSON to a UTF-8 file, and the summary line
+mail-triage threads --max-days 30 --out FILE     # a one-off backtest further back than the settings allow (up to 60)
+```
+
+`--min-days N` and `--max-days N` (working days) override the settings for one run. `--waiting-on me` (the asks others
+are waiting on you for) isn't built yet: it's refused with exit 2. The conversation reader it will use is the same one.
+
+### What counts as an ask
+
+- **The window:** messages sent between `min_working_days` (default 3) and `max_working_days` (default 15, at most 15)
+  working days ago. **A working day** is a weekday that isn't a whole day off by `[leave]` (your leave, or a bank
+  holiday, read from your calendar as the rest of mail-triage reads them); a half day counts. The day it was sent isn't
+  counted and today is: an email sent on Monday is 3 working days quiet on Thursday. If the calendar can't be read,
+  only weekends are left out, and the JSON says so.
+- **Only the newest message you sent in each conversation counts.** A later one replaces the earlier ask (and, if it's
+  too recent, there's nothing yet).
+- **Left out, each counted under `excluded`:** `meeting` (meeting requests, updates, cancellations and responses, by
+  Graph's message type or the `IPM.Schedule.*` class, never by subject); `automated` (an automatic or rule reply, a
+  delivery or read report, a recall, by message class; a forward a `forward` rule made); `too_recent`; `to_self` (no one
+  in To but you); `skip_people` (everyone in To is in `skip_people`); `crowd` (more than `max_recipients` people in To:
+  **CC never counts as asked**); `external` (anyone in To outside your domains, unless `external = true`); `fyi`
+  (`skip_subjects`, `skip_phrases`, or thanks in under 15 words with no `?`); `no_signal` (no `?` and no request phrase,
+  with `require_signal`); `group` (an address of yours in To that isn't a person in the directory: a distribution list);
+  `replaced` (a later message of yours in the conversation that isn't in Sent Items).
+- **Only the new text is read:** Graph's `uniqueBody` (the message without the quoted history), cleaned as a meeting
+  email's note is (1.31.0: quoted history, your signature, `[notes] ignore` boilerplate), cut to 1,500 characters. A
+  `?` counts only outside links and quoted text, in the text or the subject (RE:/FW: aside).
+- **A reply** is any later message in the conversation, in any folder, from someone other than you, that isn't a
+  draft, a meeting message or an automatic reply. From one of the people asked: `replied`. From anyone else (a
+  colleague answering for them): `replied_by_other`. An automatic reply from someone asked sets `auto_replied`.
+- **Replied somewhere else:** each asked person's mail to you since the ask, in other conversations, is listed under
+  their `contact_since` (up to three, newest first). It closes nothing.
+- **Personnel and need-to-know threads keep their text out:** a subject or text matching `personnel_patterns` or
+  `never_terms` is `sensitive`; its `text` and its contacts' `preview`s are null. The subject and link stay.
+
+### Settings: `[threads]`
+
+All optional, read strictly. Patterns are Python's dialect, matched ignoring case.
+
+```toml
+[threads]
+# min_working_days = 3        # N: quiet this long before it's an ask waiting
+# max_working_days = 15       # how far back (1 to 15)
+# max_recipients = 3          # more people than this in To isn't an ask of anyone; CC never counts
+# external = false            # asks of people outside your domains ([send_draft] internal_domains, else your address's)
+# require_signal = true       # a `?` or a request phrase is needed
+# skip_people = []            # addresses never counted as asked (patterns), e.g. ['^servicedesk@']
+# skip_subjects = ['^FYI\b', '\bfor info\b', '\bno action\b']
+# skip_phrases = ['\bno need to reply\b', '\bnothing needed\b']
+# ask_phrases = [...]         # default: can/could/would you, please, let me know, any update, by <day or date>, when can
+# personnel_patterns = [...]  # default: review(s), performance, sick(ness), absence(s), disciplinary, grievance(s),
+#                             # salary/salaries, pay, health, family (whole words)
+# never_terms = []            # words (not patterns) that keep a thread's text out too
+# lookup_scope = "User.ReadBasic.All"   # the permission the directory is read with; "User.Read.All" where that's granted
+```
+
+### Permissions and reads
+
+**No new consent:** Mail.Read for Sent Items, the conversations and `uniqueBody`; the calendar as mail-triage already
+reads it; `lookup_scope` for the directory. When the directory can't be read (not granted, or refused), nothing is
+dropped as a group and `directory` says `unavailable`.
+
+The reads: the calendar once; Sent Items over the window, a page of 50 at a time, with each message's new text in the
+listing; then, for what's left after the filters, the directory, each conversation and each asked person's mail since,
+as GETs in Graph `/$batch` calls (background-tools-lib's `BatchGetAsync`: the Outlook cap kept, up to 20 a call, a 429
+or 5xx retried per request after its Retry-After). A page's `@odata.nextLink` is read in the next round. **A 429 that
+outlasts those retries, or a lost network, just after the laptop wakes is held and the read tried again quietly**
+(`settle_minutes`, as a scheduled run is); otherwise it fails with exit 1 and a line on standard error. Log lines go
+to the log file only, so `--json`'s output is the JSON alone.
+
+### The JSON
+
+```json
+{
+  "waiting_on": "them",
+  "channel": "mail",
+  "today": "2026-12-10",
+  "window": {"from": "2026-11-19", "to": "2026-12-07", "min_working_days": 3, "max_working_days": 15, "days_off": "calendar"},
+  "directory": "checked",
+  "read": {"sent": 40, "conversations": 31, "batched_requests": 12, "batch_rounds": 2},
+  "excluded": {"external": 3, "fyi": 2, "meeting": 6, "no_signal": 11, "too_recent": 5},
+  "candidates": [
+    {
+      "key": "AAQkAD...|<abc@mail.example.com>",
+      "channel": "mail",
+      "conversation_id": "AAQkAD...",
+      "message_id": "AAMkAG...",
+      "internet_message_id": "<abc@mail.example.com>",
+      "web_link": "https://outlook.office365.com/owa/?ItemID=...",
+      "sent": "2026-12-07T10:00:00+00:00",
+      "quiet_working_days": 3,
+      "to": [
+        {"name": "Pat Lee", "address": "pat@example.com", "external": false, "directory": "person",
+         "contact_since": [{"channel": "mail", "when": "2026-12-08T09:00:00+00:00", "link": "https://...", "message_id": "<def@...>", "preview": "About the figures: ..."}]}
+      ],
+      "cc_count": 1,
+      "external": false,
+      "subject": "Budget for Q1",
+      "text": "Hi Pat,\nCould you send me the figures for Q1 by Friday?",
+      "sensitive": false,
+      "sensitive_why": null,
+      "signals": ["question", "could you", "by friday"],
+      "replied": false,
+      "replied_by_other": false,
+      "auto_replied": false,
+      "reply": null
+    }
+  ],
+  "took_seconds": 6.2,
+  "graph_calls": 14
+}
+```
+
+- `key` is the conversation id and the ask's internet message ID (the sent message's id that survives a move), joined
+  by `|`: a new message of yours in the thread is a new key. `sent` and every `when` are local time with the offset.
+- `window.to` is the last day whose messages are quiet long enough; `window.days_off` is `calendar` or `weekends only`.
+- `directory` per person is `person` or `unknown` (outside your domains, or the directory unread; a group is left out,
+  so never listed); the top-level `directory` is `checked`, `unavailable` or `not needed`.
+- `reply` is the first reply: `from` (`name`, `address`), `when`, `link`, `message_id`, and `by_asked` (one of the
+  people in To). Every candidate is listed, replied or not, so a program can drop a proposal whose reply has landed.
+- `sensitive_why` is `personnel` or `never_terms`; then `text` and the contacts' `preview`s are null.
+- `graph_calls` counts each request, each page and each request in a batch.
 
 ## Sent Items: tidied by kind, never real mail
 
