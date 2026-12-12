@@ -186,6 +186,16 @@ public static class Cli
 
             mail-triage watch              run now, then every every_minutes in working hours; what autostart runs
             mail-triage autostart on        the watcher at every logon, and now (off, restart, status)
+            mail-triage capabilities        what this version honours, one a line: pause, outbound-guard
+
+            right-hand's pause (pause_file) holds every write to Microsoft: a run's own writes wait (soft or hard), and
+            after the pause one that would tell someone (a forward, an answer, a move, a decline, a cancellation) is
+            queued for you instead when the pause held it or what triggered it arrived during it; by hand, --yes goes in
+            a soft pause and says so, and is refused in a hard one (exit 2, nothing sent). The outbound guard reads each
+            send's text first (send-draft, send-invite, series-change, respond, cancel, invite, leave --decline, forward):
+            a finding holds it (exit 2, nothing sent), and the flag it names overrides it, by hand, on the record:
+                --allow-term "ALIAS"            a need-to-know term, by its alias (repeatable)
+                --allow ID                      any other finding, by its id (repeatable)
 
         Options before the command: --config FILE, --version, and (this version only) --writes live|journal|refuse,
         --journal FILE.
@@ -194,7 +204,7 @@ public static class Cli
     private static readonly string[] Commands =
         ["config", "sign-in", "run", "list", "delete", "resolve", "keep", "clear", "watch", "deleted", "summary", "raised", "which", "invite", "file",
          "move", "hold", "send-invite", "respond", "cancel", "sent", "leave", "one-to-ones", "double-bookings", "days-off", "autostart", "handle", "forward", "restore",
-         "kept", "requeue", "drafts", "send-draft", "series", "series-end", "series-change", "threads"];
+         "kept", "requeue", "drafts", "send-draft", "series", "series-end", "series-change", "threads", "capabilities"];
 
     /// <summary>The parsed command line.</summary>
     internal sealed class Args
@@ -209,8 +219,16 @@ public static class Cli
         public HashSet<string> Flags = [];
         public Dictionary<string, string> Values = [];
 
+        /// <summary>--allow-term and --allow (1.45.0): repeatable, each value kept.</summary>
+        public Dictionary<string, List<string>> Many = [];
+
         public bool Flag(string name) => Flags.Contains(name);
         public string? Value(string name) => Values.GetValueOrDefault(name);
+        public IReadOnlyList<string> All(string name) => Many.GetValueOrDefault(name) ?? [];
+
+        /// <summary>The owner's overrides for the outbound guard, by hand (1.45.0).</summary>
+        public BackgroundTools.Outbound.Allowances Allowances =>
+            BackgroundTools.Outbound.Allowances.From(All("--allow-term"), All("--allow"));
     }
 
     private static readonly Dictionary<string, (string[] Flags, string[] Values)> Options = new()
@@ -244,6 +262,10 @@ public static class Cli
         ["send-draft"] = (["--yes", "--full"], ["--seen"]),
         ["threads"] = (["--json"], ["--waiting-on", "--out", "--min-days", "--max-days"]),
     };
+
+    /// <summary>The commands that send text through the outbound guard (1.45.0), which take its overrides: --allow-term
+    /// ALIAS and --allow ID, each repeatable, by hand.</summary>
+    private static readonly HashSet<string> Guarded = ["send-draft", "send-invite", "series-change", "respond", "cancel", "invite", "leave", "forward"];
 
     internal static Args Parse(string[] argv)
     {
@@ -302,6 +324,13 @@ public static class Cli
                 var name = eq > 0 ? arg[..eq] : arg;
                 if (flags.Contains(name) && eq < 0)
                     a.Flags.Add(name);
+                else if (name is "--allow-term" or "--allow" && Guarded.Contains(a.Command))
+                {
+                    var value = eq > 0 ? arg[(eq + 1)..] : i + 1 < argv.Length ? argv[++i] : throw new UsageException($"argument {name}: expected one argument");
+                    if (!a.Many.TryGetValue(name, out var list))
+                        a.Many[name] = list = [];
+                    list.Add(value);
+                }
                 else if (values.Contains(name))
                     a.Values[name] = eq > 0 ? arg[(eq + 1)..] : i + 1 < argv.Length ? argv[++i] : throw new UsageException($"argument {name}: expected one argument");
                 else
@@ -453,6 +482,12 @@ public static class Cli
             Print(host.Out, args.Config ?? Settings.CreateDefault());
             return 0;
         }
+        if (args.Command == "capabilities")   // 1.45.0: for right-hand's `pause status`, one a line
+        {
+            foreach (var capability in Gate.Capabilities)
+                Print(host.Out, capability);
+            return 0;
+        }
         Settings settings;
         try
         {
@@ -465,7 +500,9 @@ public static class Cli
         }
         settings.ApplySettling();
         var scheduled = args.Flag("--scheduled");
-        var log = Logger.Create(settings.LogFile, host.Echo && !scheduled ? host.Out : null, stampEcho: false);
+        var plainLog = Logger.Create(settings.LogFile, host.Echo && !scheduled ? host.Out : null, stampEcho: false);
+        // 1.45.0: once a command's or run's gates are open, need-to-know terms are written as their aliases (the guard's Redact)
+        Action<string> log = line => plainLog(settings.Redact(line));
 
         if (args.Command == "autostart")
             return AutostartCommand(args.Positional[0], settings, host);
@@ -554,27 +591,27 @@ public static class Cli
             if (args.Command == "days-off")
                 return DaysOffCommand(args, settings, graph, host);
             if (args.Command == "restore")
-                return Restores.Run(settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), args.Positional[0],
+                return Restores.Run(settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), args.Positional[0],
                     args.Flag("--yes"), args.Flag("--again"), log, line => Print(host.Out, line), host.Sleep);
             if (args.Command == "drafts")   // 1.36.0: reads only, without the run lock
                 return SendDrafts.List(settings, graph, args.Flag("--all"), args.Flag("--json"), host);
             if (args.Command == "send-draft")   // 1.36.0: --yes gets the live door; a preview, one that refuses every write
-                return SendDrafts.Run(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+                return SendDrafts.Run(args, settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), log, host);
             if (args.Command == "sent")
-                return SentCommand(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+                return SentCommand(args, settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), log, host);
             if (args.Command == "hold")
-                return HoldCommand(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+                return HoldCommand(args, settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), log, host);
             if (args.Command == "send-invite")
-                return SendInvites.Run(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+                return SendInvites.Run(args, settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), log, host);
             if (args.Command == "series")   // 1.38.0: reads only
                 return SeriesCommands.Show(args, settings, graph, host);
             if (args.Command == "series-end")
-                return SeriesCommands.End(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+                return SeriesCommands.End(args, settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), log, host);
             if (args.Command == "series-change")
-                return SeriesCommands.Change(args, settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host);
+                return SeriesCommands.Change(args, settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), log, host);
             if (args.Command is "respond" or "cancel")
                 return CalendarWrites.Run(args.Command, args.Positional, args.Value("--note") ?? "", args.Flag("--series"), args.Flag("--yes"),
-                    args.Flag("--again"), settings, graph, args.Flag("--yes") ? Door(args, graph, args.Writes, settings) : WriteDoor.Refusing(), log, host.Out, host.Err);
+                    args.Flag("--again"), settings, graph, ByHand(args, graph, settings, log, host, args.Flag("--yes")), log, host.Out, host.Err);
             if (args.Command is "invite" or "move" or "leave")
             {
                 if (settings.Invites is null)
@@ -591,11 +628,14 @@ public static class Cli
                 // 1.28.0: invite and move write only with --yes, whatever --writes says; without it they preview through a
                 // door that refuses every write. 1.29.0: so does leave, which writes only with --decline --yes.
                 var preview = args.Command is "invite" or "move" ? !args.Flag("--yes") : args.Command == "leave" && !(args.Flag("--decline") && args.Flag("--yes"));
-                return CalendarCommand(args, settings, graph, preview ? WriteDoor.Refusing() : Door(args, graph, args.Writes, settings), log, host);
+                return CalendarCommand(args, settings, graph, ByHand(args, graph, settings, log, host, !preview), log, host);
             }
             if (args.Command == "forward" && !args.Flag("--yes"))
-                return Triage.PreviewForward(settings, new Mailbox(graph, WriteDoor.Refusing().Mail), args.Positional, args.Value("--rule"),
-                    line => Print(host.Out, line));   // 1.28.0: reads only, without the run lock
+            {
+                var preview = ByHand(args, graph, settings, log, host, false);
+                return Triage.PreviewForward(settings, new Mailbox(graph, preview.Mail), args.Positional, args.Value("--rule"),
+                    line => Print(host.Out, line), preview.Gate);   // 1.28.0: reads only, without the run lock
+            }
             RunReport report;
             if (args.Command == "run" && scheduled)
             {
@@ -604,7 +644,7 @@ public static class Cli
                 report = Settle.Run(() =>
                 {
                     using (Locks.Exclusive(Watcher.RunLock(settings), 600, "triage run"))
-                        return RunWith(settings, graph, Door(args, graph, args.Flag("--dry-run") ? WriteMode.Refuse : args.Writes, settings),
+                        return RunWith(settings, graph, Door(args, graph, args.Flag("--dry-run") ? WriteMode.Refuse : args.Writes, settings, Gate.Open(settings, Actor.Auto, log)),
                             args.Flag("--dry-run"), log);
                 }, log, new SettleOptions { What = "triage run" });
                 if (report.New > 0 && settings.Notify == "new")
@@ -613,7 +653,12 @@ public static class Cli
             }
             using (Locks.Exclusive(Watcher.RunLock(settings), 600, "triage run"))
             {
-                var door = Door(args, graph, args.Flag("--dry-run") ? WriteMode.Refuse : args.Writes, settings);
+                // 1.45.0: `run` applies the rules, so its writes are the tool's own (held by any pause); the rest are yours
+                var door = Door(args, graph, args.Flag("--dry-run") ? WriteMode.Refuse : args.Writes, settings,
+                    args.Command == "run" ? Gate.Open(settings, Actor.Auto, log)
+                        : Gate.Open(settings, Actor.Hand, log, host.Out, host.Err, args.Allowances, guard: Guarded.Contains(args.Command)));
+                if (args.Command != "run" && door.Mode == WriteMode.Live && door.Gate?.HeldUpFront(args.Command) is { } held)
+                    throw new WriteHeldException(held, args.Command);
                 if (args.Command is "delete" or "resolve")
                 {
                     Triage.Delete(settings, new Mailbox(graph, door.Mail), args.Positional, log);
@@ -641,6 +686,13 @@ public static class Cli
                 host.Notify($"{report.New} email{(report.New > 1 ? "s" : "")} to review", ["mail-triage list"]);
             return 0;
         }
+        catch (WriteHeldException held)
+        {
+            // 1.45.0: a write by hand the pause or the guard held (a run's are settled in RunWith): nothing sent, exit 2
+            foreach (var line in held.Pass.Lines)
+                Print(host.Err, settings.Redact(line));
+            return held.Pass.ExitCode;
+        }
         catch (SignInNeededException error)
         {
             log($"sign-in needed: {error.Message}{Settle.Note(error)}");
@@ -662,14 +714,28 @@ public static class Cli
         }
     }
 
-    /// <summary>The write door for this command line: journal mode appends each intended write to --journal (or the log).</summary>
-    private static WriteDoor Door(Args args, IGraph graph, WriteMode mode, Settings settings)
+    /// <summary>The write door for this command line: journal mode appends each intended write to --journal (or the log).
+    /// 1.45.0: a live door's writes each ask <paramref name="gate"/> first (the pause, and the guard for a send).</summary>
+    private static WriteDoor Door(Args args, IGraph graph, WriteMode mode, Settings settings, Gate? gate = null)
     {
         if (mode != WriteMode.Journal)
-            return WriteDoor.For(mode, graph);
+            return WriteDoor.For(mode, graph, gate: gate);
         var file = args.Journal;
         var log = Logger.Create(file ?? settings.LogFile);
         return WriteDoor.Journaling(call => log($"journal (not sent): {call.Text}"));
+    }
+
+    /// <summary>The door for a command you ran (1.45.0): with --yes the live door (or --writes' other modes), without it a
+    /// preview's, which refuses every write; both with the gates by hand, so the preview can say what --yes would meet (the
+    /// pause, the guard's findings). The guard's tiers are read only for a command that sends text.</summary>
+    /// <para>A live --yes is refused before it does anything, its own records included, when the pause holds writes by
+    /// hand (hard, or a pause file that won't read): WriteHeldException, exit 2. The pause is asked again at each write.</para>
+    private static WriteDoor ByHand(Args args, IGraph graph, Settings settings, Action<string> log, CliHost host, bool yes)
+    {
+        var gate = Gate.Open(settings, Actor.Hand, log, host.Out, host.Err, args.Allowances, guard: Guarded.Contains(args.Command));
+        if (yes && args.Writes == WriteMode.Live && gate.HeldUpFront(args.Command) is { } held)
+            throw new WriteHeldException(held, args.Command);
+        return yes ? Door(args, graph, args.Writes, settings, gate) : WriteDoor.Refusing(gate);
     }
 
     /// <summary>Handlers run only when the run may write: a handler writes outside the write door.</summary>
@@ -684,19 +750,39 @@ public static class Cli
         using var clock = timer is null ? AwakeClock.StartNew() : null;
         var callsBefore = (graph as IGraphCalls)?.Calls;
         var mailbox = new Mailbox(graph, door.Mail, dryRun) { Folders = folders };
-        var report = Triage.Run(settings, mailbox, settings.Invites is null ? null : new Calendar(graph, door.Calendar), dryRun, log,
-            door.Mode == WriteMode.Live && !dryRun ? new Handlers(settings) : null, logDone: false);
+        // 1.45.0: the run's own writes each ask the pause first (the passes, through Gate.Current; every write, through the door)
+        var gate = dryRun ? null : door.Gate;
+        using var gates = Gate.Use(gate);
+        RunReport report;
+        try
+        {
+            report = Triage.Run(settings, mailbox, settings.Invites is null ? null : new Calendar(graph, door.Calendar), dryRun, log,
+                door.Mode == WriteMode.Live && !dryRun ? new Handlers(settings) : null, logDone: false);
+        }
+        catch (WriteHeldException held)
+        {
+            // The pause began during the run (each write is asked just before it): what's done is done, the rest waits
+            log($"paused during the run: {held.What} {Gate.Why(held.Pass)}; the rest waits for the pause to end");
+            return new RunReport(0, 0, 0, 0, 0, 0) { Done = "done: stopped by the pause" };
+        }
         if (settings.Sent is not null)
         {
             try
             {
-                SentItems.RunScheduled(settings, mailbox, dryRun, log);   // 1.19.0: nothing until the first `sent --yes`
+                if (gate?.Paused(Gate.SentTidy, "sent items") != true)
+                    SentItems.RunScheduled(settings, mailbox, dryRun, log);   // 1.19.0: nothing until the first `sent --yes`
+            }
+            catch (WriteHeldException)
+            {
+                log("sent: paused during the tidy: the rest is tidied after the pause");
             }
             catch (Exception error) when (error is not SignInNeededException)
             {
                 log($"sent: failed: {error.GetType().Name}: {error.Message}");   // Sent Items never stops the triage run
             }
         }
+        if (gate is { HeldThisRun: > 0 })
+            log($"paused: {gate.HeldThisRun} automatic write(s) held this run, nothing sent (counted once each in the pause/held item)");
         var (awake, asleep) = timer?.Invoke() ?? (clock!.Elapsed, clock.Asleep);
         log(report.Done + Took(awake, (graph as IGraphCalls)?.Calls - callsBefore, AwakeClock.AsleepNote(asleep)));
         return report;
@@ -709,7 +795,7 @@ public static class Cli
         + (calls is { } n ? $", {n} Graph call{(n == 1 ? "" : "s")}" : "") + asleep;
 
     private static RunReport RunOnce(Settings settings, IGraph graph, Args args, Action<string> log, bool dryRun, FolderIds? folders = null) =>
-        RunWith(settings, graph, Door(args, graph, args.Writes, settings), dryRun, log, folders);
+        RunWith(settings, graph, Door(args, graph, args.Writes, settings, Gate.Open(settings, Actor.Auto, log)), dryRun, log, folders);
 
     /// <summary>`kept` (1.33.0): what `keep` took off the queue, newest last, each with the number `requeue` takes.</summary>
     private static int KeptCommand(Settings settings, bool json, CliHost host)
@@ -829,16 +915,38 @@ public static class Cli
         var again = args.Flag("--again");
         if (args.Command == "invite")
         {
+            // 1.45.0: each note the answers send (yours, or the one the queue suggests for a decline), through the outbound guard;
+            // the organisers' addresses aren't in the queue, so it's checked as going outside (the stricter)
+            var notes = Triage.PlanAnswer(settings, args.Positional[1..], args.Positional[0], args.Value("--note") ?? "", !args.Flag("--silent"),
+                    args.Flag("--series"), args.Flag("--move"))
+                .Where(p => p.Respond && p.Text.Trim().Length > 0).Select(p => p.Text).Distinct(StringComparer.Ordinal).ToList();
             // 1.28.0: without --yes, a preview: it reads the queue (and the events it names) and takes no lock, so it
             // neither waits for a run nor holds one up.
             if (!args.Flag("--yes"))
-                return Triage.PreviewAnswer(settings, calendar, args.Positional[1..], args.Positional[0], args.Value("--note") ?? "", !args.Flag("--silent"),
+            {
+                var shown = Triage.PreviewAnswer(settings, calendar, args.Positional[1..], args.Positional[0], args.Value("--note") ?? "", !args.Flag("--silent"),
                     args.Flag("--series"), args.Flag("--move"), line => Print(host.Out, line), args.Flag("--again"), log);
+                foreach (var line in (notes.Count == 0 ? [null] : notes.Select(n => CalendarWrites.NoteMessage("invite answer", n, []))).SelectMany(m => door.Gate?.Preview(m) ?? []).Distinct())
+                    Print(host.Out, line);
+                return shown;
+            }
+            var passes = new List<BackgroundTools.WriteDoor.DoorPass>();
+            foreach (var n in notes)
+            {
+                if (CalendarWrites.NoteGate(door, CalendarWrites.NoteMessage("invite answer", n, []), args.Positional[0] == "decline" ? Gate.Decline : Gate.Answer,
+                        out var pass) is { } held)
+                    return held;
+                if (pass is not null)
+                    passes.Add(pass);
+            }
             (int Answered, int NotDone) answered;
             using (Locks.Exclusive(Watcher.RunLock(settings), 600, "triage run"))
                 answered = Triage.Answer(settings, calendar, args.Positional[1..], args.Positional[0], args.Value("--note") ?? "", !args.Flag("--silent"), log,
                     series: args.Flag("--series"), move: args.Flag("--move"), again: args.Flag("--again"), say: line => Print(host.Err, line),
                     journal: door.Mode == WriteMode.Live);
+            if (answered.Answered + answered.NotDone > 0)
+                foreach (var pass in passes)
+                    pass.Sent();
             return answered.NotDone > 0 ? 1 : 0;   // 1.30.0: a lost answer, or one skipped for an earlier one, exits 1
         }
         if (args.Command == "move")
@@ -1004,8 +1112,26 @@ public static class Cli
             Print(host.Out, $"Nothing in your leave over the next {days} days that you haven't declined.");
             return 0;
         }
+        // 1.45.0: each note the declines send, through the outbound guard, to the organisers it goes to
+        var leaveNotes = found.Where(d => d.Respond && d.Note.Trim().Length > 0).GroupBy(d => d.Note)
+            .Select(g => CalendarWrites.NoteMessage("decline on leave", g.Key, g.Select(d => InviteTriage.Organiser(d.Event).Address).Where(a => a.Length > 0).Distinct().ToList())!)
+            .ToList();
         if (decline && !args.Flag("--yes"))
-            return PreviewLeaveDeclines(found, days, earlier, again, host);   // 1.29.0: what --decline --yes would send, and nothing sent
+        {
+            var shown = PreviewLeaveDeclines(found, days, earlier, again, host);   // 1.29.0: what --decline --yes would send, and nothing sent
+            foreach (var line in (leaveNotes.Count == 0 ? [null] : leaveNotes.Cast<BackgroundTools.Outbound.OutboundMessage?>()).SelectMany(m => door.Gate?.Preview(m) ?? []).Distinct())
+                Print(host.Out, line);
+            return shown;
+        }
+        var leavePasses = new List<BackgroundTools.WriteDoor.DoorPass>();
+        if (decline)
+            foreach (var m in leaveNotes)
+            {
+                if (CalendarWrites.NoteGate(door, m, Gate.Decline, out var pass) is { } held)
+                    return held;
+                if (pass is not null)
+                    leavePasses.Add(pass);
+            }
         var unconfirmed = 0;
         var skipped = 0;
         foreach (var d in found)
@@ -1059,6 +1185,9 @@ public static class Cli
             : $": {declined} declined, each occurrence on its own."));
         if (decline)
             log($"leave sweep: declined {declined} meeting(s)");
+        if (declined + unconfirmed > 0)
+            foreach (var pass in leavePasses)
+                pass.Sent();
         return decline && unconfirmed + skipped > 0 ? 1 : 0;   // 1.30.0: a lost answer exits 1, as `move` does
     }
 

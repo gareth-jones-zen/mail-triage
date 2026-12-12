@@ -163,6 +163,25 @@ public static class CalendarWrites
         }
     }
 
+    /// <summary>The note an answer or a cancellation sends (1.45.0), as the outbound guard reads it; null for no note.</summary>
+    internal static BackgroundTools.Outbound.OutboundMessage? NoteMessage(string subject, string note, IReadOnlyList<string> to) =>
+        note.Trim().Length == 0 ? null : new()
+        {
+            Tool = Gate.Tool, Channel = "calendar", Destination = subject, Recipients = to, Body = note,
+            BodyFormat = BackgroundTools.Outbound.TextFormat.Text,
+        };
+
+    /// <summary>At --yes, before a by-hand answer's or cancellation's write (1.45.0): the pause, then the outbound guard on
+    /// its note. Null to go on (with the pass, for its Sent() after), or the exit code: 2, nothing sent.</summary>
+    internal static int? NoteGate(WriteDoor door, BackgroundTools.Outbound.OutboundMessage? message, string what, out BackgroundTools.WriteDoor.DoorPass? pass)
+    {
+        pass = null;
+        if (message is null || door.Gate is not { } gate || door.Mode != WriteMode.Live)
+            return null;
+        pass = gate.Send(message, what);
+        return pass.Go ? null : gate.Refuse(pass);
+    }
+
     private static int Respond(string action, JsonObject e, string subject, DateTime start, DateTime end, string when, string target, string scope,
         string note, bool yes, Settings settings, Calendar calendar, WriteDoor door, Action<string> log, Action<string> Out, Action<string> Err, Once once)
     {
@@ -178,15 +197,25 @@ public static class CalendarWrites
         var intended = UnconfirmedWrites.AnswerEntry("respond", target, null, subject, action, $"{PyTime.Strftime(start, "%a %d %b %H:%M")}, {scope}", end);
         if (once.Before("respond", UnconfirmedWrites.Answered, now => UnconfirmedWrites.Answered(now, intended)) is { } done)
             return done;
+        var message = NoteMessage(subject, note, organiserAddress.Length > 0 ? [organiserAddress] : []);
         if (!yes)
         {
             Out($"Would answer {what}.");
             Out($"  Would send {organiser} a response: {send}.");
+            foreach (var line in door.Gate?.Preview(message) ?? [])
+                Out(line);
             Out(once.Tail.Length > 0 ? once.Tail : "Nothing sent. Run again with --yes to send it.");
             return 0;
         }
-        if (Write(() => calendar.Respond(target, action, note, send: true), "answer", subject, start, log, Err, lost => once.Lost(intended, lost)) is { } failed)
+        if (NoteGate(door, message, action == "decline" ? Gate.Decline : Gate.Answer, out var pass) is { } held)
+            return held;
+        if (Write(() => calendar.Respond(target, action, note, send: true), "answer", subject, start, log, Err, lost =>
+            {
+                once.Lost(intended, lost);
+                pass?.Sent();
+            }) is { } failed)
             return failed;
+        pass?.Sent();
         if (door.Mode != WriteMode.Live)
         {
             Out($"Journalled, not sent: {Verb(action)} for {what}.");
@@ -227,19 +256,28 @@ public static class CalendarWrites
             }
             else
                 Out($"Would delete your block \"{subject}\", {when} ({scope}). No one else is invited, so no one is told.");
+            foreach (var line in door.Gate?.Preview(isMeeting ? NoteMessage(subject, note, others.Select(InviteTriage.Address).ToList()) : null) ?? [])
+                Out(line);
             Out(once.Tail.Length > 0 ? once.Tail.Replace("Nothing sent.", "Nothing changed.").Replace("to send it", "to do it")
                 : "Nothing changed. Run again with --yes to do it.");
             return 0;
         }
         var intended = UnconfirmedWrites.CancelEntry(target, null, subject, isMeeting, $"{PyTime.Strftime(start, "%a %d %b %H:%M")}, {scope}", end);
+        if (NoteGate(door, isMeeting ? NoteMessage(subject, note, others.Select(InviteTriage.Address).ToList()) : null, Gate.Cancel, out var pass) is { } held)
+            return held;
         if (Write(() =>
             {
                 if (isMeeting)
                     calendar.Cancel(target, note);
                 else
                     calendar.Remove(target);
-            }, isMeeting ? "cancel" : "delete", subject, start, log, Err, lost => once.Lost(intended, lost)) is { } failed)
+            }, isMeeting ? "cancel" : "delete", subject, start, log, Err, lost =>
+            {
+                once.Lost(intended, lost);
+                pass?.Sent();
+            }) is { } failed)
             return failed;
+        pass?.Sent();
         if (door.Mode != WriteMode.Live)
         {
             Out($"Journalled, not sent: {(isMeeting ? "cancel" : "delete")} \"{subject}\", {when} ({scope}).");

@@ -74,7 +74,19 @@ public interface IGraphCalls
 }
 
 /// <summary>A write was asked of a Graph that only reads: a bug, never a decision. Nothing was sent.</summary>
-public sealed class WriteRefusedException(string what) : Exception($"Refused a write ({what}): this run may only read.");
+public class WriteRefusedException : Exception
+{
+    public WriteRefusedException(string what)
+        : base($"Refused a write ({what}): this run may only read.")
+    {
+    }
+
+    /// <summary>For a write refused for another reason (1.45.0: WriteHeldException, held at the write door).</summary>
+    protected WriteRefusedException(string message, bool _)
+        : base(message)
+    {
+    }
+}
 
 /// <summary>The second fence, under the write door: every read goes through this, which refuses any method but GET,
 /// and the one POST that only reads (getSchedule). The mail and calendar code reads only through it.</summary>

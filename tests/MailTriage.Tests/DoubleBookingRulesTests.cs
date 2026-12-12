@@ -357,4 +357,55 @@ public sealed class DoubleBookingRules_ : IDisposable
         var (items, acted, _) = Run(calendar, settings: plain);
         Assert.Equal((2, 0, 0), (items.Count, acted.Count, calendar.Moves.Count));
     }
+
+    // ---- 1.45.0: the pause and the outbound guard ---------------------------------------------------------------
+
+    private (List<JsonObject> Items, List<JsonObject> Acted) Gated(Settings settings, FakeCalendar calendar, JsonObject done, JsonObject? raised = null)
+    {
+        using (Clock.Use(new FixedTime(now)))
+        using (Gate.Use(Gate.Open(settings, WinBackground.Actor.Auto, Quiet)))
+        {
+            var (items, acted, _) = DoubleBookingPlanner.Run(settings, calendar, calendar.Items, raised ?? [], Quiet, now, done);
+            return (items, acted);
+        }
+    }
+
+    [Fact]
+    public void paused_nothing_is_moved_or_declined_and_after_the_pause_both_are_raised_not_done()
+    {
+        var settings = dir.Settings("pause_file = \"pause.json\"\n" + Text() + "\n[review]\nfile = \"review.json\"\n", "gated.toml");
+        var pause = Path.Combine(dir.Path, "pause.json");
+        WinBackground.PauseFile.Pause(pause, null, new DateTimeOffset(now.AddHours(-1)));
+        var (done, raised) = (new JsonObject(), new JsonObject());
+        var calendar = new FakeCalendar([Slt(), CatchUp(), Ert()], RichBusy());
+        var (items, acted) = Gated(settings, calendar, done, raised);
+        Assert.Empty(calendar.Moves);
+        Assert.Empty(calendar.Answers);
+        Assert.Empty(acted);
+        Assert.Empty(items);
+        Assert.Contains("meeting move", File.ReadAllText(Path.Combine(dir.Path, "review.json")));
+
+        WinBackground.PauseFile.Resume(pause, null, new DateTimeOffset(now.AddMinutes(1)));
+        (items, acted) = Gated(settings, calendar, done, raised);
+        Assert.Empty(calendar.Moves);
+        Assert.Empty(calendar.Answers);
+        Assert.Equal(2, items.Count);
+        Assert.All(items, i => Assert.Contains("RAISED, not done: held while paused", i.Str("check")));
+        Assert.Empty(Gated(settings, calendar, done, raised).Items);   // raised once
+        Assert.Empty(calendar.Moves);
+    }
+
+    [Fact]
+    public void a_decline_note_the_guard_holds_is_raised_and_the_move_still_goes()
+    {
+        File.WriteAllText(Path.Combine(dir.Path, "outbound-guard.toml"), RunGateTests.OwnerTier);
+        var settings = dir.Settings(Text(Rules.Replace("Sorry, there's an in-person", "Sorry, Bluebell and an in-person")), "noted.toml");
+        var calendar = new FakeCalendar([Slt(), CatchUp(), Ert()], RichBusy());
+        var (items, _) = Gated(settings, calendar, []);
+        Assert.Single(calendar.Moves);   // a move sends no text of its own
+        Assert.Empty(calendar.Answers);
+        var raised = Assert.Single(items);
+        Assert.Contains("held by the outbound guard", raised.Str("check"));
+        Assert.DoesNotContain("Bluebell", raised.Str("check"));
+    }
 }

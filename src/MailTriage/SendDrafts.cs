@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using BackgroundTools.Outbound;
 using M365Graph;
 using PyCompat;
 using WinBackground;
@@ -58,7 +59,11 @@ public static class SendDrafts
                                + (External ? " (external)" : "");
     }
 
-    public sealed record Attachment(string Name, long Size, string ContentType, bool Inline, string Type);
+    public sealed record Attachment(string Name, long Size, string ContentType, bool Inline, string Type)
+    {
+        /// <summary>Its Graph id (1.45.0), for the outbound guard to read a file's content.</summary>
+        public string? Id { get; init; }
+    }
 
     /// <summary>A draft as read, everything the preview shows and the fingerprint covers.</summary>
     public sealed class Draft
@@ -201,7 +206,35 @@ public static class SendDrafts
     private static List<Attachment> Attachments(Context c, string id) =>
         c.Reader.Pages($"/me/messages/{id}/attachments?$select=id,name,contentType,size,isInline,lastModifiedDateTime", Mailbox.Scopes, Immutable)
             .Select(a => new Attachment(a.StrOr("name"), a.Get("size") is JsonValue v && v.TryGetValue<long>(out var n) ? n : 0, a.StrOr("contentType"),
-                a.Truthy("isInline"), (a.Str("@odata.type") ?? "").Replace("#microsoft.graph.", ""))).ToList();
+                a.Truthy("isInline"), (a.Str("@odata.type") ?? "").Replace("#microsoft.graph.", "")) { Id = a.Str("id") }).ToList();
+
+    /// <summary>What the outbound guard reads of a draft (1.45.0), as Graph holds it: the subject, the body as stored (HTML
+    /// or text), everyone it goes to, and each attachment that isn't inline: a file the guard can read (text, markdown,
+    /// HTML, .docx, .pptx) with its content; anything else by name only, which the guard holds as unread until it's
+    /// overridden (--allow unread:NAME). Inline images (a signature's logo) aren't passed: the guard can't read images.</summary>
+    internal static OutboundMessage Outbound(Context c, Draft d) => new()
+    {
+        Tool = Gate.Tool, Channel = "email", Destination = d.Subject, Recipients = d.People.Select(p => p.Address).ToList(),
+        Subject = d.Subject, Body = d.BodyContent,
+        BodyFormat = d.BodyType.Equals("html", StringComparison.OrdinalIgnoreCase) ? TextFormat.Html : TextFormat.Text,
+        Attachments = d.Attachments.Where(a => !a.Inline).Select(a => new OutboundFile { Name = a.Name, Bytes = Content(c, d, a) }).ToList(),
+    };
+
+    /// <summary>A file attachment's bytes when the guard can read its kind; null otherwise (held as unread).</summary>
+    private static byte[]? Content(Context c, Draft d, Attachment a)
+    {
+        if (a.Type != "fileAttachment" || a.Id is null || !TextOf.CanRead(a.Name))
+            return null;
+        try
+        {
+            return c.Reader.Request($"/me/messages/{d.Id}/attachments/{a.Id}", scopes: Mailbox.Scopes, headers: Immutable).Str("contentBytes") is { } b
+                ? Convert.FromBase64String(b) : null;
+        }
+        catch (Exception error) when (error is GraphRequestException or FormatException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>One draft, read in full: the message, its body as text (for the preview only), its attachments.</summary>
     internal static Draft Read(Context c, string id)
@@ -766,6 +799,9 @@ public static class SendDrafts
         {
             foreach (var line in Preview(c, v, args.Flag("--full"), yes ? null : graph.Granted(SendScopes)))
                 Out(line);
+            if (v.Refusals.Count == 0 && door.Gate is { } gate)   // 1.45.0: the pause and the outbound guard, as --yes would meet them
+                foreach (var line in gate.Preview(Outbound(c, d)))
+                    Out(line);
             if (v.Refusals.Count > 0)
             {
                 Err($"Can't send it: {string.Join("; ", v.Refusals)}. Nothing sent.");
@@ -784,6 +820,17 @@ public static class SendDrafts
             return 2;
         }
 
+        // 1.45.0: the pause, then the outbound guard on the draft as read again just now, before anything is recorded or sent
+        BackgroundTools.WriteDoor.DoorPass? pass = null;
+        if (door.Gate is { } doorGate && door.Mode == WriteMode.Live)
+        {
+            pass = doorGate.Send(Outbound(c, d), Gate.DraftSend);
+            if (!pass.Go)
+            {
+                log($"draft send held  {d.Subject}: {Gate.Why(pass)}");
+                return doorGate.Refuse(pass);
+            }
+        }
         var live = door.Mode == WriteMode.Live;
         var entry = Entry(v, "sending");
         var stateKey = d.Short;
@@ -820,6 +867,7 @@ public static class SendDrafts
         {
             lost = $"{error.GetType().Name}: {error.Message}";
         }
+        pass?.Sent();   // it went, or may have: any override is journalled
         if (!live)
         {
             Out($"Journalled, not sent: \"{d.Subject}\", {Did(v, "to go").Replace("to go to ", "to ")}. Nothing recorded.");

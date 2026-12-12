@@ -56,9 +56,9 @@ internal static class Activity
                 Tool = Tool,
                 What = what,
                 By = by,
-                Subject = Blank(subject),
+                Subject = Blank(subject) is { } s ? settings.Redact(s) : null,   // 1.45.0: need-to-know terms as their aliases
                 Rule = Blank(rule),
-                Why = Blank(why),
+                Why = Blank(why) is { } w ? settings.Redact(w) : null,
                 Item = Blank(item),
                 Undo = Blank(undo),
                 Sensitivity = Blank(subject) is null ? Sensitivity.Normal : Sensitivity.Private,

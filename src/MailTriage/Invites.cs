@@ -441,12 +441,22 @@ public static class InviteTriage
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var skipped = 0;
         var memory = Remember(events);
+        var gate = dryRun ? null : Gate.Current;   // 1.45.0: right-hand's pause before each answer
         foreach (var (k, group) in series)
         {
             var first = group[0];
             var why = accepted is not null && invites.AcceptShortened ? Shortened(group, accepted) : null;
             var (start, end) = Times(first);
-            if (why is not null)
+            // 1.45.0: after a pause, an invitation that arrived (or changed) during it, or whose answer it held, is queued
+            // for you rather than answered on its own. Graph's lastModifiedDateTime is when it last came in.
+            string? raise = null;
+            if (why is not null && gate is not null)
+            {
+                if (gate.Paused(Gate.Answer, k))
+                    continue;
+                raise = gate.RaiseInstead(Gate.Answer, k, first.Str("lastModifiedDateTime"));
+            }
+            if (why is not null && raise is null)
             {
                 var send = !first.Has("responseRequested") || Py.Truthy(first.Get("responseRequested"));
                 string? unknown = null;
@@ -483,7 +493,7 @@ public static class InviteTriage
                 continue;
             }
             seen.Add(k);
-            if (raised.ContainsKey(k))
+            if (raised.ContainsKey(k) && raise is null)
                 continue;
             var rule = invites.Rules.FirstOrDefault(r => Matches(r, first, settings.Email));
             if (rule is not null && rule.Action == "skip")
@@ -506,11 +516,22 @@ public static class InviteTriage
                 ["received"] = PyTime.Iso(start, "minutes"), ["from"] = name.Length > 0 ? name : address,
                 ["subject"] = $"{(first.StrOr("subject") is { Length: > 0 } subj ? subj : "(no subject)")}: {Day(start)}–{Hm(end)}",
                 ["preview"] = PyStr.Head(first.StrOr("bodyPreview"), 300), ["rule"] = rule is not null ? rule.Name : "invite",
-                ["check"] = $"{verdict.Recommendation.ToUpperInvariant()}: {verdict.Why}" + (verdict.Note.Length > 0 ? $" | note: \"{verdict.Note}\"" : ""),
+                ["check"] = $"{verdict.Recommendation.ToUpperInvariant()}: {verdict.Why}" + (verdict.Note.Length > 0 ? $" | note: \"{settings.Redact(verdict.Note)}\"" : ""),   // 1.45.0: a term as its alias
                 ["recommendation"] = verdict.Recommendation, ["decline"] = J.Array(verdict.Decline), ["note"] = verdict.Note,
                 ["clashes"] = verdict.Clashes, ["webLink"] = first.Get("webLink").Copy(),
             };
-            if (Auto(settings, first, verdict, rule) is { } auto)
+            if (raise is null && Auto(settings, first, verdict, rule) is { } answer && gate is not null)
+            {
+                if (gate.Paused(Gate.Answer, k))
+                    continue;
+                raise = gate.RaiseInstead(Gate.Answer, k, first.Str("lastModifiedDateTime"));
+                if (raise is null && (answer.Action == "decline" || verdict.Decline.Count > 0)
+                    && (!first.Has("responseRequested") || Py.Truthy(first.Get("responseRequested"))))
+                    raise = gate.NoteHeld(Gate.Decline, verdict.Note, address.Length > 0 ? [address] : null);
+            }
+            if (raise is not null)
+                item["check"] = $"RAISED, not answered on its own: {raise}. {item.Str("check")}";
+            else if (Auto(settings, first, verdict, rule) is { } auto)
             {
                 var unknown = dryRun ? null : Unconfirmed.Try(() => MailTriage.Triage.Apply(calendar, item, auto.Action, auto.Move, log));
                 raised[k] = PyTime.Iso(Clock.Now, "seconds");
@@ -581,9 +602,12 @@ public static class InviteTriage
     /// or tentative, each occurrence once (done records it, so one you accept again is left alone), up to max_declines
     /// a run. A day is off when a leave entry (leave_pattern) or bank holiday covers it; a half day (its title says half,
     /// AM or PM) only for meetings in its hours. Returns what was done, for the record.</summary>
+    /// <para>1.45.0: paused, a decline waits; after a pause, one the pause held (or for a meeting that changed during it),
+    /// or whose note the outbound guard holds, is raised in <paramref name="raisedItems"/> instead of sent.</para>
     public static List<JsonObject> DeclineDaysOff(Settings settings, ICalendar calendar, List<JsonObject> events, JsonObject done,
-        Action<string> log, DateTime at, bool dryRun = false)
+        Action<string> log, DateTime at, bool dryRun = false, List<JsonObject>? raisedItems = null)
     {
+        var gate = dryRun ? null : Gate.Current;
         var invites = settings.Invites!;
         var view = Leave.View(settings, events);
         var (away, bankOnly) = (view.Away, view.BankOnly);
@@ -614,6 +638,24 @@ public static class InviteTriage
             }
             var note = OffNote(settings, day, away, bankOnly);
             var send = !m.Has("responseRequested") || Py.Truthy(m.Get("responseRequested"));
+            if (gate is not null)
+            {
+                if (gate.Paused(Gate.Decline, key))
+                    continue;
+                var (_, organiser) = Organiser(m);
+                if ((gate.RaiseInstead(Gate.Decline, key, m.Str("lastModifiedDateTime"))
+                     ?? (send ? gate.NoteHeld(Gate.Decline, note, organiser.Length > 0 ? [organiser] : null) : null)) is { } raise)
+                {
+                    var (oname, oaddress) = Organiser(m);
+                    raisedItems?.Add(Gate.HeldItem(key, m.Req("id"), PyTime.Iso(start, "minutes"), oname.Length > 0 ? oname : oaddress,
+                        $"{(m.StrOr("subject") is { Length: > 0 } subj ? subj : "(no subject)")}: {Day(start)}–{Hm(end)}",
+                        bankOnly.Contains(day) ? "Declined: bank holiday" : "Declined: on leave", raise, $"declined it, on your day off",
+                        $"mail-triage respond {m.Req("id")} decline --note \"{gate.NoteForCommand(note)}\"", m.Get("webLink")));
+                    done[key] = PyTime.Iso(Clock.Now, "seconds");
+                    log($"raised, not declined ({raise})  [days off: {note}] {m.StrOr("subject")} ({Day(start)})");
+                    continue;
+                }
+            }
             string? unknown = null;
             if (!dryRun)
             {
@@ -658,6 +700,7 @@ public static class InviteTriage
         var acted = new List<JsonObject>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var count = 0;
+        var gate = dryRun ? null : Gate.Current;   // 1.45.0
         foreach (var m in events.OrderBy(e => Times(e).Start))
         {
             if (!m.Truthy("isOrganizer") || m.Truthy("isCancelled") || m.Truthy("isAllDay") || m.Str("showAs") == "free" || offIds.Contains(m.Req("id")))
@@ -702,6 +745,22 @@ public static class InviteTriage
                 break;
             }
             var note = bank ? bankNote : myNote;
+            if (gate is not null)
+            {
+                // 1.45.0: paused, it waits; after a pause, a cancellation (which tells the other person) the pause held, of a
+                // meeting changed during it, or whose note the guard holds, is raised; removing your own block tells no one
+                if (gate.Paused(others.Count == 1 ? Gate.Cancel : Gate.Remove, key))
+                    continue;
+                if (others.Count == 1 && (gate.RaiseInstead(Gate.Cancel, key, m.Str("lastModifiedDateTime")) ?? gate.NoteHeld(Gate.Cancel, note, others)) is { } raise)
+                {
+                    items.Add(Gate.HeldItem(key, m.Req("id"), PyTime.Iso(start, "minutes"), others[0], subject,
+                        $"Cancelled: your meeting, {(bank ? "bank holiday" : "on leave")}", raise, "cancelled it, on your day off",
+                        $"mail-triage cancel {m.Req("id")} --note \"{gate.NoteForCommand(note)}\"", m.Get("webLink")));
+                    done[key] = PyTime.Iso(Clock.Now, "seconds");
+                    log($"raised, not cancelled ({raise})  [days off] {m.StrOr("subject")} ({Day(start)})");
+                    continue;
+                }
+            }
             string? unknown = null;
             if (!dryRun)
             {

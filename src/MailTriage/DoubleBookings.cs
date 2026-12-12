@@ -238,6 +238,7 @@ public static class DoubleBookingPlanner
             Forget(done, at);
         var x = calendar is not null && config is { Rules.Count: > 0 } ? new Context(settings, calendar, events, at, done) : null;
         var changes = 0;
+        var gate = dryRun || config is not { Act: true } ? null : Gate.Current;   // 1.45.0: right-hand's pause
         void Queue(Clash c, string? note)
         {
             seen.Add(c.Key);
@@ -275,6 +276,30 @@ public static class DoubleBookingPlanner
                     log($"double bookings: max_actions ({config.MaxActions}) reached; the rest wait for the next run");
                 seen.Add(c.Key);
                 continue;
+            }
+            if (gate is not null)
+            {
+                // 1.45.0: paused, it waits; after a pause, a move or decline the pause held (or of a meeting changed during
+                // it), or a decline whose note the guard holds, is queued for you rather than made
+                var what = r.Action == "move" ? Gate.Move : Gate.Decline;
+                if (gate.Paused(what, c.Key))
+                {
+                    seen.Add(c.Key);
+                    continue;
+                }
+                var (_, organiser) = InviteTriage.Organiser(r.Meeting!);
+                if ((gate.RaiseInstead(what, c.Key, r.Meeting!.Str("lastModifiedDateTime"))
+                     ?? (r.Action == "decline" ? gate.NoteHeld(Gate.Decline, r.Rule!.Note, organiser.Length > 0 ? [organiser] : null) : null)) is { } raise)
+                {
+                    x!.Settle(r);
+                    done[other.Id] = new JsonObject
+                    {
+                        ["action"] = r.Action, ["rule"] = r.Rule!.Name, ["subject"] = other.Subject, ["start"] = Stamp(other.Start),
+                        ["to"] = r.To is { } held ? Stamp(held.Start) : null, ["at"] = PyTime.Iso(Clock.Now, "seconds"), ["raised"] = raise,
+                    };
+                    Queue(c, settings.Redact($"RAISED, not done: {raise}. Rule \"{r.Rule.Name}\" {Did(r, true)}"));
+                    continue;
+                }
             }
             changes++;
             x!.Settle(r);

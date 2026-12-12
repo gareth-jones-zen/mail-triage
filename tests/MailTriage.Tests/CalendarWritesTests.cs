@@ -242,4 +242,59 @@ public sealed class CalendarWritesTests : IDisposable
         Assert.Contains("No event with that id", output);
         Assert.Empty(graph.Writes);
     }
+
+    // ---- 1.45.0: the pause and the outbound guard ---------------------------------------------------------------
+
+    private void Gated(bool hard = false, bool pause = false)
+    {
+        dir.Settings("pause_file = \"pause.json\"\njournal_file = \"journal.jsonl\"\norg_domains = [\"example.com\"]\n" + Make.InviteSettings);
+        File.WriteAllText(Path.Combine(dir.Path, "outbound-guard.toml"), RunGateTests.OwnerTier);
+        if (pause)
+            WinBackground.PauseFile.Pause(Path.Combine(dir.Path, "pause.json"), ["mail-triage"], new DateTimeOffset(now.AddHours(-1)), hard: hard);
+    }
+
+    [Fact]
+    public void hard_paused_respond_and_cancel_are_refused_with_exit_2_and_nothing_recorded()
+    {
+        Gated(hard: true, pause: true);
+        var graph = new Graph(Event("occ-1", "Architecture Catch-Up", false, "accepted"),
+            Event("occ-2", "Team sync", true, "organizer", attendees: Attendee("Sam Rivers", "sam@example.com")));
+        Assert.Equal(2, Run(graph, "respond", "occ-1", "decline", "--yes").Code);
+        Assert.Equal(2, Run(graph, "cancel", "occ-2", "--yes").Code);
+        Assert.Empty(graph.Writes);
+        Assert.Empty(Recorded());
+        Assert.False(File.Exists(Path.Combine(dir.Path, "unconfirmed.json")));
+    }
+
+    [Fact]
+    public void a_note_with_a_term_is_held_for_respond_and_cancel_and_goes_once_overridden()
+    {
+        Gated();
+        var graph = new Graph(Event("occ-1", "Architecture Catch-Up", false, "accepted"),
+            Event("occ-2", "Team sync", true, "organizer", attendees: Attendee("Sam Rivers", "sam@example.com")));
+        var preview = Run(graph, "respond", "occ-1", "decline", "--note", "In the Bluebell review then").Out;
+        Assert.Contains("--allow-term \"code name A\"", preview);
+
+        var (code, output) = Run(graph, "respond", "occ-1", "decline", "--note", "In the Bluebell review then", "--yes");
+        Assert.Equal(2, code);
+        Assert.DoesNotContain("Bluebell", output);
+        Assert.Equal(2, Run(graph, "cancel", "occ-2", "--note", "Moved for Bluebell", "--yes").Code);
+        Assert.Empty(graph.Writes);
+
+        (code, output) = Run(graph, "respond", "occ-1", "decline", "--note", "In the Bluebell review then", "--yes", "--allow-term", "code name A");
+        Assert.True(code == 0, output);
+        Assert.Equal("/me/events/occ-1/decline", Assert.Single(graph.Writes).Url);
+        Assert.Contains("\"override\"", File.ReadAllText(Path.Combine(dir.Path, "journal.jsonl")));
+        Assert.DoesNotContain("Bluebell", File.ReadAllText(Path.Combine(dir.Path, "journal.jsonl")));
+        Assert.DoesNotContain("Bluebell", File.ReadAllText(Path.Combine(dir.Path, "log.txt")));
+    }
+
+    [Fact]
+    public void a_blocks_removal_sends_no_text_so_only_the_pause_is_asked()
+    {
+        Gated();
+        var graph = new Graph(Event("blk-1", "Focus time", true, "organizer", type: "singleInstance", master: null));
+        Assert.Equal(0, Run(graph, "cancel", "blk-1", "--yes").Code);
+        Assert.Single(graph.Writes);
+    }
 }

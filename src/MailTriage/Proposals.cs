@@ -96,6 +96,7 @@ public static class Proposals
         var items = new List<JsonObject>();
         var acted = new List<JsonObject>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var gate = dryRun ? null : Gate.Current;   // 1.45.0: right-hand's pause before each accepted proposal
         foreach (var name in settings.Invites!.ProposalsFolders)
         {
             // 1.43.0: from the folder's `since` when it's a triage folder too (the folder pass never reads before it, and nor
@@ -147,7 +148,15 @@ public static class Proposals
                     judged = (false, $"couldn't read the proposal (Graph said {(int)error.Status}); decide in Outlook", null);
                 }
                 var (ok, why, plan) = judged;
-                if (ok && settings.Invites.AcceptProposals)
+                string? raise = null;
+                if (ok && settings.Invites.AcceptProposals && gate is not null)
+                {
+                    // 1.45.0: paused, it waits; after a pause, a proposal that arrived during it (or that it held) is queued
+                    if (gate.Paused(Gate.Move, k))
+                        continue;
+                    raise = gate.RaiseInstead(Gate.Move, k, m.Str("receivedDateTime"));
+                }
+                if (ok && settings.Invites.AcceptProposals && raise is null)
                 {
                     string? unknown = null;
                     if (!dryRun)
@@ -189,7 +198,8 @@ public static class Proposals
                 {
                     ["folder"] = name, ["id"] = m.Req("id"), ["key"] = k, ["received"] = m.Get("receivedDateTime").Copy(), ["from"] = FromAddress(m),
                     ["subject"] = m.GetCopy("subject", ""), ["preview"] = "", ["rule"] = "New time proposed",
-                    ["check"] = $"{(ok ? "ACCEPT" : "DECIDE")}: {why}", ["webLink"] = m.Get("webLink").Copy(),
+                    ["check"] = (raise is null ? "" : $"RAISED, not accepted on its own: {raise}. ") + $"{(ok ? "ACCEPT" : "DECIDE")}: {why}",
+                    ["webLink"] = m.Get("webLink").Copy(),
                 };
                 if (plan is { } p)
                     item["move"] = new JsonObject { ["id"] = p.Id, ["start"] = PyTime.Iso(p.Start, "minutes"), ["end"] = PyTime.Iso(p.End, "minutes") };

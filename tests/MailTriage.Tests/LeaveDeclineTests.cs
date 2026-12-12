@@ -171,4 +171,95 @@ public sealed class LeaveDeclineTests : IDisposable
         Assert.Contains("POST /me/events/unasked/decline", writes);                  // tentative, in the leave
         Assert.DoesNotContain("POST /me/events/before/decline", writes);
     }
+
+    // ---------------------------------------------------------------- 1.45.0: the pause and the outbound guard
+
+    private const string Term = "Bluebell";
+
+    private string Gated(string leaveNote = "On annual leave") => dir.Write("gated.toml",
+        "pause_file = \"pause.json\"\njournal_file = \"journal.jsonl\"\norg_domains = [\"example.com\"]\n"
+        + InviteSettings.Replace("[invites]\n", $"[invites]\ndecline_days_off = true\nleave_note = \"{leaveNote}\"\n") + "\n[review]\nfile = \"review.json\"\n");
+
+    private void Pause(bool hard = false) => WinBackground.PauseFile.Pause(Path.Combine(dir.Path, "pause.json"), null,
+        new DateTimeOffset(now.AddHours(-1)), until: new DateTimeOffset(now.AddDays(3)), reason: "a quiet week", hard: hard);
+
+    private string Read(string name) => File.Exists(Path.Combine(dir.Path, name)) ? File.ReadAllText(Path.Combine(dir.Path, name)) : "";
+
+    private List<JsonObject> Held => Triage.Queue(MailTriage.Settings.Load(Path.Combine(dir.Path, "gated.toml"))).Where(i => i.Str("type") == Gate.HeldType).ToList();
+
+    [Fact]
+    public void paused_a_run_declines_nothing_and_after_the_pause_raises_what_it_held()
+    {
+        var config = Gated();
+        Pause();
+        var graph = InLeave();
+        Assert.Equal(0, Run(config, graph, "run").Code);
+        Assert.Equal(0, Run(config, graph, "run").Code);
+        Assert.Empty(graph.Writes);
+        var item = Assert.Single(JsonNode.Parse(Read("review.json"))!["items"]!.AsArray())!;
+        Assert.Equal(("pause", "held"), ((string?)item["source"], (string?)item["type"]));
+        Assert.Equal(2, (int?)item["counts"]![Gate.Decline]);   // two declines (the unanswered invite is queued as before), each counted once over two runs
+        Assert.Empty(Held);
+
+        WinBackground.PauseFile.Resume(Path.Combine(dir.Path, "pause.json"), null, new DateTimeOffset(now));
+        Assert.Equal(0, Run(config, graph, "run").Code);
+        Assert.Empty(graph.Writes);   // each was held while paused, so it's raised for you, not sent
+        var raised = Held.Single(i => i.Str("id") == "occ-1");
+        Assert.StartsWith("RAISED, not done: held while paused (", raised.Str("check"));
+        Assert.Contains("`mail-triage respond occ-1 decline --note \"On annual leave 16/12 to 18/12\"`", raised.Str("check"));
+        Assert.Equal(2, Held.Count);
+        Assert.Equal(0, Run(config, graph, "run").Code);   // raised once: not again, not declined
+        Assert.Empty(graph.Writes);
+        Assert.Equal(2, Held.Count);
+    }
+
+    [Fact]
+    public void hard_paused_a_decline_by_hand_is_refused_with_exit_2_and_soft_paused_it_goes()
+    {
+        var config = Gated();
+        Pause(hard: true);
+        var graph = InLeave();
+        var (code, output) = Run(config, graph, "leave", "--decline", "--yes");
+        Assert.Equal(2, code);
+        Assert.Contains("right-hand resume", output);
+        Assert.Empty(graph.Writes);
+        Assert.Equal("", Read("days-off.json"));
+
+        Pause();   // soft now
+        (code, output) = Run(config, graph, "leave", "--decline", "--yes");
+        Assert.True(code == 0, output);
+        Assert.Contains("POST /me/events/occ-1/decline", graph.Writes.Select(w => $"{w.Method} {w.Url}"));
+        Assert.Contains("because you ran it by hand", output);
+    }
+
+    [Fact]
+    public void a_leave_note_the_guard_holds_is_refused_by_hand_raised_on_a_run_and_never_written()
+    {
+        var config = Gated(leaveNote: $"At the {Term} offsite");
+        File.WriteAllText(Path.Combine(dir.Path, "outbound-guard.toml"), RunGateTests.OwnerTier);
+        var graph = InLeave();
+        var (code, output) = Run(config, graph, "leave", "--decline", "--yes");
+        Assert.Equal(2, code);
+        Assert.Empty(graph.Writes);
+        Assert.Contains("code name A", output);
+        Assert.Contains("--allow-term", output);
+        Assert.DoesNotContain(Term, output, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(0, Run(config, graph, "run").Code);
+        Assert.DoesNotContain(graph.Writes, w => w.Url == "/me/events/occ-1/decline");
+        var raised = Held.Single(i => i.Str("id") == "occ-1");
+        Assert.Contains("held by the outbound guard", raised.Str("check"));
+        Assert.Contains("<your own note", raised.Str("check"));
+        // the queue keeps the settings' note only as the invite's payload (`invite` sends it, through the guard); what it shows is masked
+        var shown = string.Join("\n", Triage.Queue(MailTriage.Settings.Load(config)).Select(i => i.Str("check")));
+        foreach (var text in new[] { Read("log.txt"), shown, Read("journal.jsonl"), Read("review.json") })
+            Assert.DoesNotContain(Term, text, StringComparison.OrdinalIgnoreCase);
+
+        // overridden by hand, on the record: it goes, and the override is journalled
+        (code, output) = Run(config, graph, "leave", "--decline", "--yes", "--allow-term", "code name A");
+        Assert.True(code == 0, output);
+        Assert.Contains("POST /me/events/one-off/decline", graph.Writes.Select(w => $"{w.Method} {w.Url}"));
+        Assert.Contains("\"override\"", Read("journal.jsonl"));
+        Assert.DoesNotContain(Term, Read("journal.jsonl"), StringComparison.OrdinalIgnoreCase);
+    }
 }

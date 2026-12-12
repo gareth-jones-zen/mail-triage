@@ -89,25 +89,30 @@ public sealed record WriteCall(string Method, string Url, JsonNode? Body)
 /// <summary>The writers for one mode. Live writers write through the given (unfenced) Graph; the others never touch it.</summary>
 public sealed class WriteDoor
 {
-    private WriteDoor(WriteMode mode, IMailWriter mail, ICalendarWriter calendar, List<WriteCall> journal)
+    private WriteDoor(WriteMode mode, IMailWriter mail, ICalendarWriter calendar, List<WriteCall> journal, Gate? gate = null)
     {
         Mode = mode;
         Mail = mail;
         Calendar = calendar;
         Journal = journal;
+        Gate = gate;
     }
 
     public WriteMode Mode { get; }
+
+    /// <summary>The pause gate and the outbound guard (1.45.0): a Live door's writes each ask it first; a send's caller
+    /// checks its text through it, and a preview shows what --yes would meet. Null: no gates (tests, journal and dry runs).</summary>
+    public Gate? Gate { get; }
     public IMailWriter Mail { get; }
     public ICalendarWriter Calendar { get; }
 
     /// <summary>What a Journal door was asked to write, in order (empty otherwise).</summary>
     public List<WriteCall> Journal { get; }
 
-    public static WriteDoor Live(IGraph graph)
+    public static WriteDoor Live(IGraph graph, Gate? gate = null)
     {
-        var send = new GraphWrites(graph);
-        return new WriteDoor(WriteMode.Live, send, send, []);
+        var send = new GraphWrites(graph, gate);
+        return new WriteDoor(WriteMode.Live, send, send, [], gate);
     }
 
     public static WriteDoor Journaling(Action<WriteCall>? also = null)
@@ -121,15 +126,16 @@ public sealed class WriteDoor
         return new WriteDoor(WriteMode.Journal, record, record, journal);
     }
 
-    public static WriteDoor Refusing()
+    /// <summary>A door that refuses every write: a preview's (with the gates, so it can say what --yes would meet) or a dry run's.</summary>
+    public static WriteDoor Refusing(Gate? gate = null)
     {
         var refuse = new GraphWrites(call => throw new WriteRefusedException($"{call.Method} {call.Url}"));
-        return new WriteDoor(WriteMode.Refuse, refuse, refuse, []);
+        return new WriteDoor(WriteMode.Refuse, refuse, refuse, [], gate);
     }
 
-    public static WriteDoor For(WriteMode mode, IGraph graph, Action<WriteCall>? journal = null) => mode switch
+    public static WriteDoor For(WriteMode mode, IGraph graph, Action<WriteCall>? journal = null, Gate? gate = null) => mode switch
     {
-        WriteMode.Live => Live(graph),
+        WriteMode.Live => Live(graph, gate),
         WriteMode.Journal => Journaling(journal),
         _ => Refusing(),
     };
@@ -152,12 +158,22 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
         ["Content-Length"] = "0",
     };
 
-    public GraphWrites(IGraph graph)
+    /// <summary>1.45.0: every write asks the gate first (the pause; a send's text was checked by its caller), so nothing
+    /// reaches Microsoft while it holds: WriteHeldException, nothing sent.</summary>
+    private readonly Gate? gate;
+
+    public GraphWrites(IGraph graph, Gate? gate = null)
     {
+        this.gate = gate;
         send = (call, scopes) => graph.Request(call.Url, call.Method, call.Body, scopes);
         sendOnce = (call, scopes, headers) => graph.RequestOnce(call.Url, call.Method, call.Body, scopes, headers);
         Sends = true;
     }
+
+    /// <summary>The gates this writer asks (null: none, as in a journal or a refusing writer).</summary>
+    public Gate? Gate => gate;
+
+    private void Ask(string what) => gate?.Write(what);
 
     public GraphWrites(Action<WriteCall> sink)
     {
@@ -175,31 +191,48 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
 
     public void Delete(string messageId)
     {
+        Ask(MailTriage.Gate.Delete);
         send(new WriteCall("PATCH", $"/me/messages/{messageId}", new JsonObject { ["isRead"] = true }), MailScopes);
         send(new WriteCall("POST", $"/me/messages/{messageId}/move", new JsonObject { ["destinationId"] = "deleteditems" }), MailScopes);
     }
 
-    public void File(string messageId, string folderId) =>
+    public void File(string messageId, string folderId)
+    {
+        Ask(MailTriage.Gate.File);
         send(new WriteCall("POST", $"/me/messages/{messageId}/move", new JsonObject { ["destinationId"] = folderId }), MailScopes);
+    }
 
-    public void Forward(string messageId, IReadOnlyList<string> to, string comment) =>
+    public void Forward(string messageId, IReadOnlyList<string> to, string comment)
+    {
+        Ask(MailTriage.Gate.Forward);
         send(new WriteCall("POST", $"/me/messages/{messageId}/forward", new JsonObject
         {
             ["comment"] = comment,
             ["toRecipients"] = new JsonArray(to.Select(a => (JsonNode)new JsonObject { ["emailAddress"] = new JsonObject { ["address"] = a } }).ToArray()),
         }), SendScopes);
+    }
 
-    public void MarkRead(string messageId) =>
+    public void MarkRead(string messageId)
+    {
+        Ask(MailTriage.Gate.MarkRead);
         send(new WriteCall("PATCH", $"/me/messages/{messageId}", new JsonObject { ["isRead"] = true }), MailScopes);
+    }
 
-    public JsonObject? Restore(string messageId) =>
-        sendOnce(new WriteCall("POST", $"/me/messages/{messageId}/move", new JsonObject { ["destinationId"] = "inbox" }), MailScopes, null);
+    public JsonObject? Restore(string messageId)
+    {
+        Ask(MailTriage.Gate.Restore);
+        return sendOnce(new WriteCall("POST", $"/me/messages/{messageId}/move", new JsonObject { ["destinationId"] = "inbox" }), MailScopes, null);
+    }
 
-    public void SendDraft(string messageId) =>
+    public void SendDraft(string messageId)
+    {
+        Ask(MailTriage.Gate.DraftSend);
         sendOnce(new WriteCall("POST", $"/me/messages/{messageId}/send", null), SendScopes, SendDraftHeaders);
+    }
 
     public void Respond(string eventId, string action, string note, bool send)
     {
+        Ask(action == "decline" ? MailTriage.Gate.Decline : MailTriage.Gate.Answer);
         var verb = action switch
         {
             "accept" => "accept",
@@ -216,26 +249,36 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
     public void Move(string eventId, DateTime start, DateTime end, string timezone, JsonObject? body = null)
     {
         JsonObject When(DateTime t) => new() { ["dateTime"] = PyTime.Strftime(t, "%Y-%m-%dT%H:%M:00"), ["timeZone"] = timezone };
+        Ask(MailTriage.Gate.Move);
         var patch = new JsonObject { ["start"] = When(start), ["end"] = When(end) };
         if (body is not null)
             patch["body"] = body;
         send(new WriteCall("PATCH", $"/me/events/{eventId}", patch), CalendarScopes);
     }
 
-    public void Cancel(string eventId, string comment) =>
+    public void Cancel(string eventId, string comment)
+    {
+        Ask(MailTriage.Gate.Cancel);
         send(new WriteCall("POST", $"/me/events/{eventId}/cancel", new JsonObject { ["comment"] = comment }), CalendarScopes);
+    }
 
-    public void Remove(string eventId) => send(new WriteCall("DELETE", $"/me/events/{eventId}", null), CalendarScopes);
+    public void Remove(string eventId)
+    {
+        Ask(MailTriage.Gate.Remove);
+        send(new WriteCall("DELETE", $"/me/events/{eventId}", null), CalendarScopes);
+    }
 
     public JsonObject? Hold(JsonObject body, IReadOnlyCollection<string>? rooms = null)
     {
         Holds.CheckOnlyRooms(body, rooms);
+        Ask(MailTriage.Gate.Hold);
         return send(new WriteCall("POST", "/me/events", body), CalendarScopes);
     }
 
     public JsonObject? Invite(JsonObject body, IReadOnlyCollection<string> people, IReadOnlyCollection<string> rooms)
     {
         SendInvites.CheckAttendees(body, people, rooms);
+        Ask(MailTriage.Gate.Invitation);
         return sendOnce(new WriteCall("POST", "/me/events", body), CalendarScopes, null);
     }
 
@@ -247,6 +290,7 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
             Holds.CheckOnlyRooms(body, rooms);
         else
             SendInvites.CheckAttendees(body, people, rooms);
+        Ask(MailTriage.Gate.Series);
         return sendOnce(new WriteCall("POST", "/me/events", body), CalendarScopes, null);
     }
 
@@ -257,6 +301,7 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
                 throw new InvalidOperationException($"Refusing to change {key} on a series: only its times and recurrence are changed here.");
         if (patch["recurrence"] is not JsonObject)
             throw new InvalidOperationException("Refusing a series change without its recurrence.");
+        Ask(MailTriage.Gate.SeriesChange);
         sendOnce(new WriteCall("PATCH", $"/me/events/{eventId}", patch), CalendarScopes, null);
     }
 
@@ -267,6 +312,7 @@ internal sealed class GraphWrites : IMailWriter, ICalendarWriter
         foreach (var (key, _) in options)
             if (!TeamsOptions.IsCopyable(key))
                 throw new InvalidOperationException($"Refusing to change {key} on a Teams meeting: only its meeting options are changed here.");
+        Ask(MailTriage.Gate.Options);
         sendOnce(new WriteCall("PATCH", $"/me/onlineMeetings/{meetingId}", options), TeamsOptions.Scopes, null);
     }
 }

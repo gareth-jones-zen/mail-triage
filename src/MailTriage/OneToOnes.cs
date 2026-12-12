@@ -599,6 +599,31 @@ public static partial class OneToOnePlanner
                     Held = d.Held, Reason = d.Reason,
                     Suggest = $"move it to {InviteTriage.Day(d.To!.Value.Start)}–{InviteTriage.Hm(d.To.Value.End)}, or leave it",
                 };
+            if (d.Act && !dryRun && d.Action is "move" or "cancel" && Gate.Current is { } gate)
+            {
+                // 1.45.0: paused, it waits; after a pause, a move or cancellation (which tells them) the pause held, of an
+                // occurrence changed during it, or whose note the outbound guard holds, is queued for you instead, once
+                var what = d.Action == "cancel" ? Gate.Cancel : Gate.Move;
+                var gateKey = $"{mode.Key}:{meeting.Req("id")}@{Stamp(d.Start)}";
+                if (!raised.ContainsKey($"{mode.Key}-raised:{meeting.Req("id")}@{Stamp(d.Start)}") && gate.Paused(what, gateKey))
+                    continue;
+                var raise = raised.ContainsKey($"{mode.Key}-raised:{meeting.Req("id")}@{Stamp(d.Start)}") ? "raised before"
+                    : gate.RaiseInstead(what, gateKey, meeting.Str("lastModifiedDateTime")) ?? gate.NoteHeld(what, d.Note, [d.Report.Email]);
+                if (raise == "raised before")
+                    continue;
+                if (raise is not null)
+                {
+                    raised[$"{mode.Key}-raised:{meeting.Req("id")}@{Stamp(d.Start)}"] = PyTime.Iso(Clock.Now, "seconds");
+                    d = new Decision
+                    {
+                        Meeting = meeting, Report = d.Report, CatchUp = d.CatchUp, Act = d.Act, Start = d.Start, End = d.End, Action = "raise",
+                        Why = $"{d.Why}: RAISED, not {(d.Action == "cancel" ? "cancelled" : "moved")} on its own: {raise}", DoubleBooked = d.DoubleBooked,
+                        MaxMoves = d.MaxMoves, Held = d.Held, Reason = d.Reason,
+                        Suggest = d.Action == "cancel" ? $"cancel it (`mail-triage cancel {meeting.Req("id")}`), or leave it"
+                            : $"move it to {InviteTriage.Day(d.To!.Value.Start)}–{InviteTriage.Hm(d.To.Value.End)}, or leave it",
+                    };
+                }
+            }
             if (d.Action == "raise")
             {
                 // 1.40.0: one you moved yourself is queued again for each new reason (a new clash, new leave)

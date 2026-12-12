@@ -442,9 +442,17 @@ public static class SendInvites
             return 2;
         }
 
+        // 1.45.0: what the outbound guard reads of it: the subject, the description, everyone invited
+        var outbound = new BackgroundTools.Outbound.OutboundMessage
+        {
+            Tool = Gate.Tool, Channel = "invite", Destination = subject, Recipients = [.. to, .. optional], Subject = subject, Body = body,
+            BodyFormat = BackgroundTools.Outbound.TextFormat.Text,
+        };
         if (!args.Flag("--yes"))
         {
             foreach (var line in Preview(draft, hold, settings.HoldRooms))
+                Out(line);
+            foreach (var line in door.Gate?.Preview(outbound) ?? [])
                 Out(line);
             if (repeat is not null)
                 foreach (var line in RepeatClashes(settings, calendar, draft, args.Value("--check")))
@@ -453,6 +461,17 @@ public static class SendInvites
             return 0;
         }
 
+        // 1.45.0: the pause, then the outbound guard, before anything is recorded or sent
+        BackgroundTools.WriteDoor.DoorPass? pass = null;
+        if (door.Gate is { } gate && door.Mode == WriteMode.Live)
+        {
+            pass = gate.Send(outbound, Gate.Invitation);
+            if (!pass.Go)
+            {
+                log($"invite held  {subject}: {Gate.Why(pass)}");
+                return gate.Refuse(pass);
+            }
+        }
         var live = door.Mode == WriteMode.Live;
         var entry = new JsonObject
         {
@@ -498,8 +517,10 @@ public static class SendInvites
             Err("The invitation may or may not have gone (the call failed after it was sent). Check Outlook (your calendar and Sent "
                 + "Items) before doing anything else. It's recorded as possibly sent, so it's never sent again from here; if it didn't "
                 + "go, send it from Outlook." + (hold is null ? "" : " The hold wasn't deleted."));
+            pass?.Sent();   // it may have gone: any override is journalled
             return 1;
         }
+        pass?.Sent();
         if (!live)
         {
             Out($"Journalled, not sent: {Summary(draft)}." + (hold is null ? "" : $" Would then delete the hold \"{hold.StrOr("subject")}\"."));

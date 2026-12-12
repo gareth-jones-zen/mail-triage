@@ -43,6 +43,7 @@ public sealed partial class SendDraftTests : IDisposable
         public readonly List<JsonObject> Messages = [];
         public readonly Dictionary<string, List<JsonObject>> AttachmentsOf = [];
         public readonly Dictionary<string, string> TextOf = [];
+        public readonly Dictionary<string, string> Contents = [];   // 1.45.0: an attachment's contentBytes, by its id
         public readonly List<(string Url, IReadOnlyList<string>? Scopes, IReadOnlyDictionary<string, string>? Headers)> Sends = [];
         public readonly List<string> Reads = [];
         public bool? Granted { get; set; } = true;
@@ -88,6 +89,8 @@ public sealed partial class SendDraftTests : IDisposable
             Assert.StartsWith(SendDrafts.ImmutableId, headers?["Prefer"]);
             if (url.StartsWith("/me/mailFolders/", StringComparison.Ordinal))
                 return new JsonObject { ["id"] = url.Split('/')[3].Split('?')[0] + "-id" };
+            if (url.Contains("/attachments/", StringComparison.Ordinal))
+                return new JsonObject { ["contentBytes"] = Contents.GetValueOrDefault(url.Split('/')[5].Split('?')[0]) };
             var id = url.Split('/')[3].Split('?')[0];
             var m = Find(id) ?? throw new GraphRequestException(HttpStatusCode.NotFound, method, url, "not found");
             var copy = (JsonObject)m.DeepClone();

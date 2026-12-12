@@ -7,7 +7,13 @@ namespace MailTriage.Tests;
 /// TestTemp, so the end of the run takes anything this misses).</summary>
 public sealed class TempDir : IDisposable
 {
-    public TempDir() => Path = PyPath.Resolve(TestTemp.NewFolder());
+    /// <summary>1.45.0: with the outbound guard's kit tier beside the settings, as the kit installs it (without it every
+    /// send is held, fail closed).</summary>
+    public TempDir()
+    {
+        Path = PyPath.Resolve(TestTemp.NewFolder());
+        File.WriteAllText(System.IO.Path.Combine(Path, "outbound-guard-kit.toml"), BackgroundTools.Outbound.OutboundGuard.KitTierText);
+    }
 
     public string Path { get; }
 

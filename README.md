@@ -23,6 +23,7 @@ mail-triage deleted      # what the rules deleted since you last cleared the que
 mail-triage restore 7    # one of those back to the Inbox: a preview; --yes to move it (1.32.0)
 mail-triage summary      # one line for a session briefing: what's queued and deleted (--json: the counts)
 mail-triage threads --waiting-on them --json   # your own emails with no reply after 3 working days; reads only (1.44.0)
+mail-triage capabilities # what this version honours: pause, outbound-guard (1.45.0)
 ```
 
 It works on Microsoft 365 mail through Microsoft Graph, and runs on Windows (x64).
@@ -896,6 +897,85 @@ records the writes it didn't send.
 An `undo` is the command as you'd type it: those that write to Microsoft preview without `--yes`, as always, so a UI
 shows the preview first; `keep` and `requeue` are local and act at once. Reading the journal back (since a time, by
 tool) is the library's `Journal.Read`; the file's format is in its README.
+
+## The pause and the outbound guard (1.45.0)
+
+Every write mail-triage makes to Microsoft goes through background-tools-lib's
+[write door](https://github.com/gareth-jones-zen/background-tools-lib#writedoor-v01-11-dec-2026): **right-hand's pause first, then,
+for a send with text, the outbound guard.** `mail-triage capabilities` prints `pause` and `outbound-guard`, one a
+line, for right-hand's `pause status`.
+
+```toml
+pause_file = "%EA_LOCAL%/pause.json"   # usually in the base file, beside journal_file
+org_domains = ["example.com"]          # the guard's "inside"; default: [send_draft] internal_domains, else your own domain
+
+[review]                               # where a pause/held item goes (base-config's [review] fills in the rest)
+```
+
+The guard's settings are `outbound-guard-kit.toml` (required: without it **every send is held**), any
+`outbound-guard-<org>.toml` and the owner's `outbound-guard.toml`, read from the folder this settings file is in.
+
+### The pause
+
+With no `pause_file`, or no file there, nothing is paused. A pause file that's there but won't read holds every write,
+by hand too, until `right-hand resume` rewrites it.
+
+| Who writes | Soft pause | Hard pause |
+|---|---|---|
+| **A run** (the watcher, `run`): deletes, filing, forwards, mark read, invite answers, days-off declines and cancellations, double-booking moves and declines, 1:1 and catch-up moves and cancellations, accepted proposals, decline-driven moves, the requests sweep, Sent Items | held | held |
+| **You**, a command with `--yes` | goes, and says so | refused: exit 2, nothing sent or recorded |
+
+- **A run that meets the pause writes nothing and fails nothing.** Each email or meeting is left as it is for a later
+  run: not queued, not recorded as done. Each held write is counted once per pause, however many runs see it, in one
+  `pause/held` item in the review queue ("mail-triage: 4 forwards and 2 invite answers held while paused"). The run's
+  log says `paused: N automatic write(s) held this run`. A write the run doesn't ask about first is still refused at
+  the door, and the run stops there (`done: stopped by the pause`).
+- **After the pause, the quiet writes are made** (a rule's delete or filing, tidying the requests folder, removing a
+  cancelled meeting or your own block, Sent Items): they tell no one.
+- **A write that tells someone is raised instead of made** when the pause held it, or when what triggered it arrived
+  during a pause (an email's `receivedDateTime`, an invitation's or meeting's `lastModifiedDateTime`), even a pause
+  that has ended: a forward, an invite answer, a decline, a move or cancellation with a note, an accepted proposal.
+  It's queued with why:
+
+  ```
+  RAISED, not done: held while paused (Wed 16 Dec 17:30 to Mon 4 Jan 09:00: leave). The rule would have declined it,
+  on your day off. To do it now: `mail-triage respond AAMk... decline --note "On annual leave 16/12 to 18/12"`.
+  Then `mail-triage keep <n>`.
+  ```
+
+  An email's forward becomes a review item ("arrived while paused (...): not forwarded on its own; the rule would
+  forward to ..."); an invitation or a proposed new time stays queued with `RAISED, not answered (accepted) on its
+  own: ...` before its recommendation; a double booking, a 1:1 or catch-up, or a decline's move is queued as its usual
+  item with the reason in front; a days-off decline or cancellation is a `held-while-paused` item, kept or cleared
+  like any other (`delete`, `file`, `forward` and `handle` refuse it, as it isn't an email). The writes a pause held are remembered
+  in `mail-triage-held.json` beside `state_file`, emptied when a new pause starts.
+- **By hand**, a preview says what `--yes` would meet: `With --yes: ...`. A hard pause refuses `--yes` before anything
+  is recorded (so no "sending" record is left for a send that never started).
+
+### The outbound guard
+
+Every send with text is read by the guard right before it goes; a preview shows its findings, masked, each with the
+flag that overrides it.
+
+| Send | What the guard reads |
+|---|---|
+| `send-draft` | the subject, the body as stored, everyone it goes to, and each attached file it can read (text, markdown, HTML, .docx, .pptx); another kind of file is held as unread until `--allow unread:NAME`; inline images aren't read |
+| `send-invite` | the subject, the description, everyone invited |
+| `series-change` | the new series' subject and description (with the note), everyone invited; step 2 and `--whole` send no text of their own |
+| `respond`, `cancel`, `invite`, `leave --decline` | the note, to the organiser or the attendees (`invite`'s organisers aren't in the queue, so it's checked as going outside) |
+| `forward` (by hand or a rule) | the comment; and, when anyone it goes to is outside `org_domains`, the forwarded email's subject and body (its attachments aren't read) |
+| a run's own notes (`leave_note`, `bank_holiday_note`, a double-booking rule's `note`, `[one_to_ones]` notes) | each distinct note once a run, to the people it goes to |
+
+- **By hand, a finding holds it**: exit 2, nothing sent, the findings on standard error (a need-to-know term as its
+  alias, never the term). `--allow-term "ALIAS"` or `--allow ID` (repeatable, on the commands above) overrides one, on
+  the record: one `override` line in the journal after the send.
+- **A run's send the guard holds is queued for you instead**, never overridden: a forward as a review item
+  (`held by the outbound guard: ...: not forwarded, nothing sent`), a decline or cancellation as a
+  `held-while-paused` item (a double booking's or a 1:1's as its usual item) whose command asks for your own note in
+  place of the settings' one.
+- **Nothing mail-triage writes carries a held term**: its log lines, the journal's subject and why, the raised items'
+  text and the pause/held item show the alias.
+- A guard that can't read its settings holds every send, and says so.
 
 ## JSON for other programs: `list --json` and `deleted --json`
 

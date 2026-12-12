@@ -765,12 +765,23 @@ public static class SeriesCommands
         }
 
         var copyMode = CopyMode(settings, args, s, plan.Whole);
+        // 1.45.0: what the outbound guard reads of the new series' invitation (a split's step 1): its subject, its description
+        // with the note at the top, everyone invited. A change of the whole series, or step 2, sends no text of its own.
+        var outbound = plan.Whole || step1Done ? null : new BackgroundTools.Outbound.OutboundMessage
+        {
+            Tool = Gate.Tool, Channel = "invite", Destination = s.Subject, Recipients = people.Select(InviteTriage.Address).ToList(),
+            Subject = newEvent.Str("subject") ?? s.Subject, Body = newEvent.Get("body").Str("content") ?? "",
+            BodyFormat = string.Equals(newEvent.Get("body").Str("contentType"), "text", StringComparison.OrdinalIgnoreCase)
+                ? BackgroundTools.Outbound.TextFormat.Text : BackgroundTools.Outbound.TextFormat.Html,
+        };
         if (!args.Flag("--yes"))
         {
             if (earlierText is not null)
                 Out(earlierText);
             var optionLines = OptionsPreview(graph, s, copyMode, step1Done && record.Str("options") == "done");
             foreach (var line in Preview(settings, graph, calendar, plan, people, rooms, note, args, step1Done, unchecked_, optionLines))
+                Out(line);
+            foreach (var line in door.Gate?.Preview(outbound) ?? [])
                 Out(line);
             Out((step1Lost || wholePending) && !again ? "Nothing changed. --yes would skip it, as step 1 may have gone; once you've checked Outlook, --again --yes sends it."
                 : step2 == "unconfirmed" && !again ? "Nothing changed. Once you've checked Outlook, --again --yes ends the old series."
@@ -801,6 +812,17 @@ public static class SeriesCommands
             ["change"] = change, ["plan"] = planKey, ["transaction"] = tx, ["from"] = PyTime.Iso(plan.From),
             ["end_old_after"] = PyTime.Iso(plan.OldLast!.Value), ["until"] = until,
         };
+        BackgroundTools.WriteDoor.DoorPass? pass = null;
+        if (!step1Done && outbound is not null && door.Gate is { } gate && live)
+        {
+            // 1.45.0: the pause, then the outbound guard, before anything is recorded or sent
+            pass = gate.Send(outbound, Gate.Series);
+            if (!pass.Go)
+            {
+                log($"series-change held  {s.Subject}: {Gate.Why(pass)}");
+                return gate.Refuse(pass);
+            }
+        }
         if (!step1Done)
         {
             if (live)
@@ -839,8 +861,10 @@ public static class SeriesCommands
                 Err("MAY HAVE GONE: the new series may or may not have been created (the call failed after it was sent), so the old one wasn't "
                     + "ended. Check Outlook before doing anything else. It's never sent blind: the same command looks for it first, and "
                     + "`--again --yes` sends it once more, with the same transactionId, only once you've checked.");
+                pass?.Sent();   // it may have gone: any override is journalled
                 return 1;
             }
+            pass?.Sent();
             if (!live)
             {
                 Out($"Journalled, not sent: a new series {change}; then the old one ended after {Date(plan.OldLast!.Value)}.");

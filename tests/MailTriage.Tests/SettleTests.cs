@@ -174,7 +174,7 @@ public sealed class StateFileReplace : IDisposable
         var path = System.IO.Path.Combine(dir.Path, "raised.json");
         StateFiles.Save(path, new JsonObject { ["a"] = 1 });
         Assert.Equal("{\r\n  \"a\": 1\r\n}", File.ReadAllText(path));
-        Assert.Single(Directory.GetFiles(dir.Path));
+        Assert.Single(Directory.GetFiles(dir.Path), f => !f.EndsWith("outbound-guard-kit.toml", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -192,6 +192,6 @@ public sealed class StateFileReplace : IDisposable
         }
         Assert.Equal(AtomicFile.Tries - 1, tries);
         Assert.Equal("{}", File.ReadAllText(path));
-        Assert.Single(Directory.GetFiles(dir.Path));   // the temporary file is cleaned up
+        Assert.Single(Directory.GetFiles(dir.Path), f => !f.EndsWith("outbound-guard-kit.toml", StringComparison.Ordinal));   // the temporary file is cleaned up
     }
 }

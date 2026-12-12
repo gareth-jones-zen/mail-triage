@@ -394,4 +394,26 @@ public sealed class SendInviteTests : IDisposable
         Assert.Single(graph.Calls, c => c.Method == "POST");
         Assert.Single(graph.Calls, c => c.Method == "DELETE");
     }
+
+    // ---- 1.45.0: the pause and the outbound guard ---------------------------------------------------------------
+
+    [Fact]
+    public void an_invitation_with_a_term_is_held_and_hard_paused_one_is_refused_both_before_anything_is_recorded()
+    {
+        dir.Settings("pause_file = \"pause.json\"\norg_domains = [\"example.com\"]\n" + Base);
+        File.WriteAllText(Path.Combine(dir.Path, "outbound-guard.toml"), RunGateTests.OwnerTier);
+        var graph = new Graph();
+        var (code, output) = Run(graph, "send-invite", "2026-12-01T10:00", "10:30", "Bluebell planning", "--to", "dan@example.com", "--yes");
+        Assert.Equal(2, code);
+        Assert.Contains("code name A", output);
+        Assert.DoesNotContain(graph.Calls, c => c.Method != "GET");
+        Assert.False(File.Exists(Path.Combine(dir.Path, "sent-invites.json")));
+
+        WinBackground.PauseFile.Pause(Path.Combine(dir.Path, "pause.json"), null, new DateTimeOffset(now.AddHours(-1)), hard: true);
+        (code, output) = Run(graph, "send-invite", "2026-12-01T10:00", "10:30", "Planning", "--to", "dan@example.com", "--yes");
+        Assert.Equal(2, code);
+        Assert.Contains("right-hand resume", output);
+        Assert.DoesNotContain(graph.Calls, c => c.Method != "GET");
+        Assert.False(File.Exists(Path.Combine(dir.Path, "sent-invites.json")));
+    }
 }

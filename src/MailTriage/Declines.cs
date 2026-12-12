@@ -235,6 +235,24 @@ public sealed class Declines
             raised[DeclinedChecked + k] = PyTime.Iso(Clock.Now, "seconds");
         if (Judge(m, full) is not { } v)
             return false;
+        if (!dryRun && Gate.Current is { } gate && v.Action is "move" or "done")
+        {
+            // 1.45.0: paused, it waits (the decline stays where it is); after a pause, a move for a decline that arrived
+            // during it (or that it held), or whose note the guard holds, is queued for you instead
+            if (gate.Paused(v.Action == "move" ? Gate.Move : Gate.Delete, k))
+            {
+                if (requeued)
+                    seen.Add(k);
+                return true;
+            }
+            if (v.Action == "move"
+                && (gate.RaiseInstead(Gate.Move, k, m.Str("receivedDateTime")) ?? gate.NoteHeld(Gate.Move, v.Note, [v.Person.Email])) is { } raise)
+                v = v with
+                {
+                    Action = "ask", Why = $"{v.Why}: RAISED, not moved on its own: {raise}",
+                    Suggest = v.To is { } to ? $"move it to {InviteTriage.Day(to.Start)}–{InviteTriage.Hm(to.End)}, or leave it" : null,
+                };
+        }
         var meetingId = v.Meeting.Req("id");
         var when = $"{InviteTriage.Day(v.Start)}–{InviteTriage.Hm(v.End)}";
         var from = m.Get("from").Get("emailAddress").Str("address") ?? "";

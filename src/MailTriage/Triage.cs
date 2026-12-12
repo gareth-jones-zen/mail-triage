@@ -159,6 +159,8 @@ public static class Triage
         // 1.33.0: each thing the run did, recorded, is also a line in the shared activity journal; only when it really went
         // (not a dry run, nor --writes journal or refuse).
         var journalLive = !dryRun && mailbox.Writer is GraphWrites { Sends: true };
+        // 1.45.0: right-hand's pause, asked before each of the run's own writes (null: a dry run, or not a live run)
+        var gate = dryRun ? null : Gate.Current;
         void Record(JsonObject entry, string? what = null, JsonObject? from = null)
         {
             var tag = Activity.Take(entry);
@@ -182,6 +184,11 @@ public static class Triage
                     {
                         // Its check passes now (1.9.0): deleted as a first-time pass would be, and off the queue.
                         var passLabel = $"[{passed.Rule.Name}] {Sender(message)}: {message.Fmt("subject")} ({passed.Why})";
+                        if (gate?.Paused(Gate.Delete, key) == true)
+                        {
+                            again++;   // paused: still queued, deleted once the pause ends
+                            continue;
+                        }
                         if (!dryRun)
                         {
                             mailbox.Delete(message.Req("id"));
@@ -240,6 +247,9 @@ public static class Triage
                         log($"would hand to {handler.Name}, then {handler.Then}  {subjectLabel}");
                         continue;
                     }
+                    // 1.45.0: paused, a handler whose `then` writes to the mailbox waits, so it isn't handed the email twice
+                    if (handler.Then is "delete" or "file" && gate?.Paused(handler.Then == "delete" ? Gate.Delete : Gate.File, key) == true)
+                        continue;
                     var outcome = handlers.Handle(mailbox, message, folder.Name, rule, handler);
                     if (outcome.Result == "retry")
                     {
@@ -274,6 +284,18 @@ public static class Triage
                 }
                 var label = $"[{(rule is not null ? rule.Name : "no rule")}] {Sender(message)}: {message.Fmt("subject")}"
                             + (note is { Length: > 0 } ? $" ({note})" : did is not null ? $" ({did})" : "");
+                if (action == "forward" && gate is not null)
+                {
+                    // 1.45.0: paused, left for a later run; after a pause, one that arrived during it (or was held by it) is queued
+                    if (gate.Paused(Gate.Forward, key))
+                        continue;
+                    if (gate.RaiseInstead(Gate.Forward, key, message.Str("receivedDateTime")) is { } raise)
+                    {
+                        action = "review";
+                        note = $"{raise}: not forwarded on its own; the rule would {Forwarding.Describe(rule!)} (`mail-triage forward <n>` to see it)";
+                        label += $" ({note})";
+                    }
+                }
                 if (action == "forward")
                 {
                     if (dryRun)
@@ -282,7 +304,7 @@ public static class Triage
                         forwarded++;
                         continue;
                     }
-                    var why = Forwarding.Apply(settings, mailbox, key, message.Req("id"), rule!);
+                    var why = Forwarding.Apply(settings, mailbox, key, message.Req("id"), rule!, message.Str("subject"));
                     if (why is null)
                     {
                         Record(Forwarding.Entry(folder.Name, message, rule!, NowMicro()), "forward");
@@ -294,6 +316,8 @@ public static class Triage
                     note = why;
                     label += $" ({why})";
                 }
+                if (action is "delete" or "file" && gate?.Paused(action == "delete" ? Gate.Delete : Gate.File, key) == true)
+                    continue;   // 1.45.0: paused: left in the folder, deleted or filed once the pause ends (it tells no one)
                 if (action == "delete")
                 {
                     // 1.31.0: a meeting reply a rule deletes (an acceptance) keeps its sender's note, read before it moves.
@@ -380,12 +404,14 @@ public static class Triage
             if (invites.DeclineDaysOff)
             {
                 var done = StateFiles.LoadObject(settings.DaysOffFile, () => []);
-                foreach (var a in InviteTriage.DeclineDaysOff(settings, cal, calendarEvents, done, log, Clock.Now, dryRun))
+                var held = new List<JsonObject>();   // 1.45.0: raised after a pause rather than declined
+                foreach (var a in InviteTriage.DeclineDaysOff(settings, cal, calendarEvents, done, log, Clock.Now, dryRun, held))
                     Record(new JsonObject
                     {
                         ["when"] = NowMicro(), ["folder"] = "Calendar", ["received"] = a.GetCopy("received"), ["from"] = a.GetCopy("from"),
                         ["subject"] = a.GetCopy("subject"), ["rule"] = a.GetCopy("rule"), ["did"] = a.GetCopy("why"),
                     }, from: a);
+                added.AddRange(held);
                 if (!dryRun)
                     StateFiles.Save(settings.DaysOffFile, done);
             }
@@ -465,6 +491,8 @@ public static class Triage
                 {
                     if (raised.ContainsKey(Restores.Marker + Key(m)))
                         continue;   // 1.32.0: restored by hand from Deleted Items, so left where it is
+                    if (gate?.Paused(m.Has("remove") ? Gate.Remove : Gate.Delete, Key(m)) == true)
+                        continue;   // 1.45.0: paused: tidied once the pause ends (it tells no one)
                     var cancellation = m.Has("remove") || Py.Str(m.Get("answer")).StartsWith("cancelled,", StringComparison.Ordinal);
                     var past = m.Str("answer") == Proposals.PastAnswer;   // 1.41.0: its meeting has ended, unanswered
                     var said = notes?.Take(RequestNote(m, name, cancellation));   // before the email moves (a moved email has a new id)
@@ -502,7 +530,7 @@ public static class Triage
         // Still waiting from earlier runs, and still in the folder (one deleted by hand in Outlook drops out). A note
         // (1.31.0) has no email left in a folder to see: it waits until it's kept or cleared.
         var newKeys = added.Select(i => Py.Str(i.Get("key"))).ToHashSet(StringComparer.Ordinal);
-        var carried = previous.Where(i => i.Get("key") is { } k && (seen.Contains(Py.Str(k)) || i.Str("type") == Notes.Type)
+        var carried = previous.Where(i => i.Get("key") is { } k && (seen.Contains(Py.Str(k)) || i.Str("type") is Notes.Type or Gate.HeldType)
                                           && !newKeys.Contains(Py.Str(k)) && !resolved.Contains(Py.Str(k))).ToList();
         if (inviteWindow is not null)
             foreach (var dropped in previous.Where(i => i.Str("type") == "invite" && i.Get("key") is { } k && !seen.Contains(Py.Str(k))
@@ -626,7 +654,7 @@ public static class Triage
         var noted = ids.Where(i => TypeOf(items.GetValueOrDefault(i)) == Notes.Type).Select(i => items[i].Fmt("subject")).ToList();
         if (noted.Count > 0)
             throw new LookupException($"{noted[0]} is a note on an email already deleted: `mail-triage keep <n>` takes it off the queue.");
-        var meetings = ids.Where(i => TypeOf(items.GetValueOrDefault(i)) is "one-to-one" or "double-booking" or "own-meeting").Select(i => items[i].Fmt("subject")).ToList();
+        var meetings = ids.Where(i => TypeOf(items.GetValueOrDefault(i)) is "one-to-one" or "double-booking" or "own-meeting" or Gate.HeldType).Select(i => items[i].Fmt("subject")).ToList();
         if (meetings.Count > 0)
             throw new LookupException($"{meetings[0]} is your own meeting, not an email: change it in Outlook (or `mail-triage move`), "
                                       + "then `mail-triage keep <n>`.");
@@ -685,7 +713,7 @@ public static class Triage
     public static int HandleByHand(Settings settings, Mailbox mailbox, Handlers handlers, string reference, string? handlerName, Action<string> log)
     {
         (reference, var item) = Resolve(Queue(settings), [reference], anyGraphId: true)[0];   // 1.43.1: trimmed and checked first
-        if (TypeOf(item) is "invite" or "one-to-one" or "double-booking" or "own-meeting")
+        if (TypeOf(item) is "invite" or "one-to-one" or "double-booking" or "own-meeting" or Gate.HeldType)
             throw new LookupException($"{item!.Fmt("subject")} is a meeting, not an email.");
         if (TypeOf(item) == Notes.Type)
             throw new LookupException($"{item!.Fmt("subject")} is a note on an email already deleted: `mail-triage keep <n>` takes it off the queue.");
@@ -750,7 +778,7 @@ public static class Triage
     public static int File(Settings settings, Mailbox? mailbox, IReadOnlyList<string> refs, string to, Action<string> log)
     {
         var chosen = Pick(settings, refs);
-        if (chosen.Any(i => TypeOf(i) is "invite" or "one-to-one" or "double-booking" or "own-meeting"))
+        if (chosen.Any(i => TypeOf(i) is "invite" or "one-to-one" or "double-booking" or "own-meeting" or Gate.HeldType))
             throw new LookupException("A meeting can't be filed: answer an invite with `mail-triage invite`.");
         if (chosen.Any(i => TypeOf(i) == Notes.Type))
             throw new LookupException("A note's email is already in Deleted Items: `mail-triage keep <n>` takes the note off the queue.");
@@ -786,7 +814,7 @@ public static class Triage
             foreach (var (item, message, rule) in plan)
             {
                 var label = $"{Sender(message)}: {message.Fmt("subject")}";
-                var why = Forwarding.Apply(settings, mailbox, Key(message), item.Req("id"), rule);
+                var why = Forwarding.Apply(settings, mailbox, Key(message), item.Req("id"), rule, message.Str("subject"));
                 if (why is not null)
                 {
                     notes[item.Req("id")] = why;
@@ -817,7 +845,9 @@ public static class Triage
     /// <summary>`forward` without --yes (1.28.0): each email (sender, subject, date), the rule, and who it would go to, with
     /// any recipient outside your own domain flagged. It only reads (the emails, and the forwarded file); the queue is
     /// untouched. Refuses what `forward --yes` would refuse, the same way.</summary>
-    public static int PreviewForward(Settings settings, Mailbox mailbox, IReadOnlyList<string> refs, string? ruleName, Action<string> output)
+    /// <para>1.45.0: with the gates, what --yes would meet for each: the pause, and the outbound guard's findings.</para>
+    public static int PreviewForward(Settings settings, Mailbox mailbox, IReadOnlyList<string> refs, string? ruleName, Action<string> output,
+        Gate? gate = null)
     {
         var plan = PlanForward(settings, mailbox, refs, ruleName);
         var state = StateFiles.LoadObject(settings.ForwardedFile, () => []);
@@ -843,6 +873,9 @@ public static class Triage
                 output("     (No email in the settings, so recipients outside your domain can't be flagged.)");
             else if (outside.Count > 0)
                 output($"     OUTSIDE {domain}: {string.Join(", ", outside)}");
+            if (gate is not null)
+                foreach (var line in gate.Preview(Forwarding.Message(gate, mailbox, item.Req("id"), rule, message.Str("subject"))))
+                    output("     " + line);
         }
         output(sends > 0 ? $"Nothing sent. Run again with --yes to forward {(plan.Count == 1 ? "it" : "them")}." : "Nothing sent.");
         return 0;
@@ -853,7 +886,7 @@ public static class Triage
     private static List<(JsonObject Item, JsonObject Message, Rule Rule)> PlanForward(Settings settings, Mailbox mailbox, IReadOnlyList<string> refs, string? ruleName)
     {
         var chosen = Pick(settings, refs);
-        if (chosen.Any(i => TypeOf(i) is "invite" or "one-to-one" or "double-booking" or "own-meeting"))
+        if (chosen.Any(i => TypeOf(i) is "invite" or "one-to-one" or "double-booking" or "own-meeting" or Gate.HeldType))
             throw new LookupException("A meeting can't be forwarded.");
         if (chosen.Any(i => TypeOf(i) == Notes.Type))
             throw new LookupException("A note's email is already in Deleted Items: forward it from Outlook if it should go on.");

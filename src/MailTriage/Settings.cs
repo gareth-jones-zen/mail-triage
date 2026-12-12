@@ -567,6 +567,32 @@ public sealed class Settings
     /// is where `--writes journal` records the writes it didn't send.</summary>
     public string? JournalFile { get; init; }
 
+    /// <summary>pause_file (1.45.0, top level, usually from the base beside journal_file): right-hand's pause switch
+    /// (background-tools-lib's Pause). Every write reads it first; null (the default) means never paused.</summary>
+    public string? PauseFile { get; set; }
+
+    /// <summary>org_domains (1.45.0, top level, usually from the base): the organisation's mail domains, for the outbound
+    /// guard's profile (internal when every recipient is in one of them). Empty: [send_draft] internal_domains, or your own
+    /// address's domain.</summary>
+    public List<string> OrgDomains { get; set; } = [];
+
+    /// <summary>[review] (1.45.0): the shared review queue (background-tools-lib's ReviewQueue), where the write door
+    /// raises pause/held and outbound/held. Null (no [review] section in this file): nothing raised there. The base's
+    /// file and lock apply once this file has the section; source defaults to "mail-triage".</summary>
+    public ReviewQueue.ReviewSettings? Review { get; set; }
+
+    /// <summary>The folder this settings file is in: where the outbound guard's tiers are (outbound-guard-kit.toml and the
+    /// rest).</summary>
+    public string ConfigFolder => System.IO.Path.GetDirectoryName(Path) ?? ".";
+
+    /// <summary>What mail-triage remembers about writes held while paused (1.45.0), so each is counted once per pause in
+    /// the pause/held item: beside state_file.</summary>
+    public string HeldFile => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(StateFile) ?? Local, "mail-triage-held.json");
+
+    /// <summary>Takes need-to-know terms out of what mail-triage prints, logs and journals (1.45.0): the outbound guard's
+    /// Redact once the write door is open; as it is until then.</summary>
+    internal Func<string, string> Redact { get; set; } = text => text;
+
     /// <summary>settle_minutes (1.37.0, top level, usually from the base): how long after the laptop wakes (or a logon)
     /// a sign-in, network or file-lock failure is retried quietly before it's notified. 5 by default; 0 turns it off.</summary>
     public int SettleMinutes { get; init; } = Settling.DefaultMinutes;
@@ -661,7 +687,7 @@ public sealed class Settings
         "invite_rule", "movable_block", "one_to_ones", "one_to_one", "groups", "double_bookings", "double_booking_rule", "schedule", "leave",
         "calendar_months_ahead", "sent", "sent_file", "hold", "sent_invites_file", "unconfirmed_file", "catch_ups", "catch_up_skip", "catch_up",
         "notes", "note_rule", "notes_file", "kept_file", "journal_file", "sent_drafts_file", "send_draft",
-        "settle_minutes", "series", "moves_file", "threads",
+        "settle_minutes", "series", "moves_file", "threads", "pause_file", "org_domains", "review",
     ];
 
     /// <summary>~ and %VARIABLES% expanded, with the variables given (the base's [paths], then the environment).</summary>
@@ -1147,6 +1173,7 @@ public sealed class Settings
         ReadSendDraft(raw, full, settings);
         ReadSeries(raw, full, settings);
         settings.Threads = ThreadsSettings.Read(raw, full);
+        ReadGates(raw, full, settings, baseDir, env);
         if (settings.Folders.Count == 0 && settings.Invites is null)
             throw new SettingsException($"{full} names no [[folder]] to triage, and no [invites].");
         return settings;
@@ -1554,6 +1581,48 @@ public sealed class Settings
             });
         }
         settings.Notes = config;
+    }
+
+    /// <summary>pause_file, org_domains and [review] (1.45.0), for the write door: the pause gate and the outbound guard.</summary>
+    private static void ReadGates(TomlTable raw, string full, Settings settings, string baseDir, Func<string, string?>? env)
+    {
+        if (raw.Get("pause_file") is { } pause)
+        {
+            if (pause is not string { Length: > 0 } text)
+                throw new SettingsException($"pause_file in {full} should be a path, such as \"%EA_LOCAL%/pause.json\".");
+            settings.PauseFile = ToPath(text, baseDir, env);
+        }
+        if (raw.Get("org_domains") is { } domains)
+        {
+            if (domains is not TomlArray list || list.Any(d => d is not string { Length: > 0 } s || s.Contains('@') || !s.Contains('.') || s.Any(char.IsWhiteSpace)))
+                throw new SettingsException($"org_domains in {full} should be a list of mail domains, such as [\"example.com\"].");
+            settings.OrgDomains = list.Cast<string>().Select(d => d.Trim().TrimStart('.').ToLowerInvariant()).Distinct().ToList();
+        }
+        if (raw.Get("review") is { } review)
+        {
+            if (review is TomlTable table && !table.ContainsKey("source"))
+            {
+                table = (TomlTable)Copy(table);
+                table["source"] = "mail-triage";
+                review = table;
+            }
+            try
+            {
+                settings.Review = ReviewQueue.ReviewSettings.Read(review, full, p => ToPath(p, baseDir, env));
+            }
+            catch (FormatException error)
+            {
+                throw new SettingsException(error.Message);
+            }
+        }
+    }
+
+    private static object Copy(TomlTable table)
+    {
+        var copy = new TomlTable();
+        foreach (var (key, value) in table)
+            copy[key] = value;
+        return copy;
     }
 
     /// <summary>[series] (1.39.0), read strictly: an unknown key, or copy_teams_options that isn't true or false, is an error.</summary>
