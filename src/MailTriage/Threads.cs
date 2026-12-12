@@ -591,7 +591,8 @@ public static class Threads
                 foreach (var (said, preview) in p.ContactSince)
                     contacts.Add((JsonNode)new JsonObject
                     {
-                        ["channel"] = "mail", ["when"] = Local(said.Utc), ["link"] = said.WebLink, ["message_id"] = said.InternetMessageId, ["preview"] = preview,
+                        ["channel"] = "mail", ["when"] = Local(said.Utc), ["link"] = said.WebLink, ["message_id"] = said.InternetMessageId,
+                        ["conversation_id"] = said.ConversationId, ["subject"] = said.Subject, ["preview"] = preview, ["sensitive"] = preview is null,
                     });
                 to.Add((JsonNode)new JsonObject
                 {
@@ -606,7 +607,9 @@ public static class Threads
                 ["message_id"] = c.MessageId,
                 ["internet_message_id"] = c.InternetMessageId,
                 ["web_link"] = c.Message.Str("webLink"),
+                ["from"] = Person(c.Message.Get("from").Get("emailAddress").StrOr("name"), c.Message.Get("from").Get("emailAddress").StrOr("address").ToLowerInvariant()),
                 ["sent"] = Local(c.SentUtc),
+                ["asked"] = PyTime.Iso(DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(c.SentUtc, Clock.Provider.LocalTimeZone))),
                 ["quiet_working_days"] = c.QuietWorkingDays,
                 ["to"] = to,
                 ["cc_count"] = c.CcCount,

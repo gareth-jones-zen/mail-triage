@@ -75,10 +75,12 @@ public sealed class Conversations(IGraph graph, IReadOnlyList<string>? scopes = 
             ("$top", "50"),
         ]);
 
-    public static string FromUrl(string address, DateTime sinceUtc, int top) =>
+    /// <summary>The read of one person's mail since a time; <paramref name="fields"/> defaults to <see cref="Fields"/>
+    /// (1.46.0: `written-since` adds the recipients).</summary>
+    public static string FromUrl(string address, DateTime sinceUtc, int top, string? fields = null) =>
         "/me/messages?" + Url.Encode([
             ("$filter", $"from/emailAddress/address eq '{Quote(address)}' and receivedDateTime ge {Utc(sinceUtc)}"),
-            ("$select", Fields),
+            ("$select", fields ?? Fields),
             ("$expand", ClassExpand),
             ("$top", top.ToString(System.Globalization.CultureInfo.InvariantCulture)),
         ]);
@@ -91,8 +93,9 @@ public sealed class Conversations(IGraph graph, IReadOnlyList<string>? scopes = 
 
     /// <summary>Each url's items, in the order of urls: a batch round for every url still open, then (follow) another for
     /// each @odata.nextLink, until none is left. A request that failed after the batch's retries is thrown as its Graph
-    /// error (a 429 is GraphRequestException with Throttled, which Settle holds while settling).</summary>
-    internal List<List<JsonObject>> ReadAll(IReadOnlyList<string> urls, bool follow)
+    /// error (a 429 is GraphRequestException with Throttled, which Settle holds while settling).
+    /// <para>more (1.46.0), when given, says for each url whether Graph had a further page it wasn't asked to follow.</para></summary>
+    internal List<List<JsonObject>> ReadAll(IReadOnlyList<string> urls, bool follow, bool[]? more = null)
     {
         var items = urls.Select(_ => new List<JsonObject>()).ToList();
         var open = urls.Select((url, i) => (Url: url, Index: i)).ToList();
@@ -106,8 +109,13 @@ public sealed class Conversations(IGraph graph, IReadOnlyList<string>? scopes = 
             {
                 var page = answers[k].Json();
                 items[open[k].Index].AddRange(page.Get("value").Objects());
-                if (follow && page.Str("@odata.nextLink") is { Length: > 0 } link)
-                    next.Add((link, open[k].Index));
+                if (page.Str("@odata.nextLink") is { Length: > 0 } link)
+                {
+                    if (follow)
+                        next.Add((link, open[k].Index));
+                    else if (more is not null)
+                        more[open[k].Index] = true;
+                }
             }
             open = next;
         }

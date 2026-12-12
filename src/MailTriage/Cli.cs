@@ -183,6 +183,13 @@ public static class Cli
                                             whether a reply has landed (from them or someone else) and what each person
                                             has sent you since; reads only, never writes to the mailbox; --max-days (up
                                             to 60) for a one-off backtest; --waiting-on me isn't built yet
+            mail-triage written-since --who "NAME" --since DATE [--who ... --since ...] [--json]
+            mail-triage written-since --in FILE [--json]
+                                            the mail each person has sent you since a date (YYYY-MM-DD, or an ISO
+                                            time with its offset): who is a full name (looked up in the directory)
+                                            or an address; one --since may stand for all; --in is a JSON list of
+                                            {"who", "since", "key"}; automatic replies, meeting messages and your own
+                                            left out; reads only, never writes to the mailbox
 
             mail-triage watch              run now, then every every_minutes in working hours; what autostart runs
             mail-triage autostart on        the watcher at every logon, and now (off, restart, status)
@@ -204,7 +211,7 @@ public static class Cli
     private static readonly string[] Commands =
         ["config", "sign-in", "run", "list", "delete", "resolve", "keep", "clear", "watch", "deleted", "summary", "raised", "which", "invite", "file",
          "move", "hold", "send-invite", "respond", "cancel", "sent", "leave", "one-to-ones", "double-bookings", "days-off", "autostart", "handle", "forward", "restore",
-         "kept", "requeue", "drafts", "send-draft", "series", "series-end", "series-change", "threads", "capabilities"];
+         "kept", "requeue", "drafts", "send-draft", "series", "series-end", "series-change", "threads", "written-since", "capabilities"];
 
     /// <summary>The parsed command line.</summary>
     internal sealed class Args
@@ -261,6 +268,13 @@ public static class Cli
         ["drafts"] = (["--all", "--json"], []),
         ["send-draft"] = (["--yes", "--full"], ["--seen"]),
         ["threads"] = (["--json"], ["--waiting-on", "--out", "--min-days", "--max-days"]),
+        ["written-since"] = (["--json"], ["--in"]),
+    };
+
+    /// <summary>Options that may be given more than once, each value kept in order (1.46.0: written-since's --who and --since).</summary>
+    private static readonly Dictionary<string, string[]> Repeated = new()
+    {
+        ["written-since"] = ["--who", "--since"],
     };
 
     /// <summary>The commands that send text through the outbound guard (1.45.0), which take its overrides: --allow-term
@@ -324,7 +338,7 @@ public static class Cli
                 var name = eq > 0 ? arg[..eq] : arg;
                 if (flags.Contains(name) && eq < 0)
                     a.Flags.Add(name);
-                else if (name is "--allow-term" or "--allow" && Guarded.Contains(a.Command))
+                else if ((name is "--allow-term" or "--allow" && Guarded.Contains(a.Command)) || Repeated.GetValueOrDefault(a.Command, []).Contains(name))
                 {
                     var value = eq > 0 ? arg[(eq + 1)..] : i + 1 < argv.Length ? argv[++i] : throw new UsageException($"argument {name}: expected one argument");
                     if (!a.Many.TryGetValue(name, out var list))
@@ -436,6 +450,13 @@ public static class Cli
             throw new UsageException($"argument --waiting-on: invalid choice: {Py.ReprString(on)} (choose from 'them', 'me')");
         if (a.Command == "threads" && a.Flag("--json") && a.Value("--out") is not null)
             throw new UsageException("argument --out: not allowed with argument --json");
+        if (a.Command == "written-since")
+        {
+            if (a.Value("--in") is not null && (a.All("--who").Count > 0 || a.All("--since").Count > 0))
+                throw new UsageException("argument --in: not allowed with arguments --who and --since");
+            if (a.Value("--in") is null)
+                WrittenSince.Pairs(a.All("--who"), a.All("--since"));
+        }
         foreach (var name in new[] { "--days", "--check", "--min-days", "--max-days" })
             if (a.Value(name) is { } days && !long.TryParse(days, out _))
                 throw new UsageException($"argument {name}: invalid int value: {Py.ReprString(days)}");
@@ -584,6 +605,8 @@ public static class Cli
             var graph = host.Graph(settings, scheduled ? false : null);
             if (args.Command == "threads")   // 1.44.0: reads only, without the run lock
                 return ThreadsCommand(args, settings, graph, host);
+            if (args.Command == "written-since")   // 1.46.0: reads only, without the run lock
+                return WrittenSinceCommand(args, settings, graph, host);
             if (args.Command == "one-to-ones")
                 return OneToOnesCommand(args, settings, graph, host);
             if (args.Command == "double-bookings")
@@ -1520,6 +1543,83 @@ public static class Cli
         }
         var left = result.Excluded.Count == 0 ? "nothing" : string.Join(", ", result.Excluded.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => $"{e.Value} {e.Key}"));
         Print(host.Out, $"{line}; left out: {left}{(result.DaysOffRead ? "" : "; days off unknown (weekends only)")}{Took(clock.Elapsed, calls)}.");
+        return 0;
+    }
+
+    /// <summary>`written-since` (1.46.0): see <see cref="WrittenSince"/>. Reads only (no run lock, no write door), inside
+    /// Settle as `threads` is; log lines go to the log file only, so --json's output is the JSON alone. Exit 0 whatever was
+    /// found (an unresolved or ambiguous person is in the output), 1 when the read failed, 2 for a bad list.</summary>
+    internal static int WrittenSinceCommand(Args args, Settings settings, IGraph graph, CliHost host, SettleOptions? settle = null)
+    {
+        List<WhoSince> asked;
+        try
+        {
+            if (args.Value("--in") is { } file)
+            {
+                var full = PyPath.Resolve(file);
+                if (!File.Exists(full))
+                    throw new UsageException($"--in: {full} isn't there");
+                asked = WrittenSince.ReadList(File.ReadAllText(full));
+            }
+            else
+                asked = WrittenSince.Pairs(args.All("--who"), args.All("--since"));
+        }
+        catch (UsageException error)
+        {
+            Print(host.Err, $"written-since: {error.Message}");
+            return 2;
+        }
+        var log = Logger.Create(settings.LogFile);
+        using var clock = AwakeClock.StartNew();
+        var callsBefore = (graph as IGraphCalls)?.Calls;
+        WrittenSinceResult result;
+        try
+        {
+            result = Settle.Run(() => WrittenSince.Find(settings, graph, asked, Clock.Now, log), log, settle ?? new SettleOptions { What = "written-since read" });
+        }
+        catch (SignInNeededException error)
+        {
+            log($"written-since: sign-in needed: {error.Message}{Settle.Note(error)}");
+            Print(host.Err, $"sign-in needed: {error.Message}");
+            return 1;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            log($"written-since: failed: {FailureText.Line(error)}{Settle.Note(error)}");
+            Print(host.Err, $"written-since: failed: {FailureText.Line(error)}{Settle.Note(error)}");
+            return 1;
+        }
+        var calls = (graph as IGraphCalls)?.Calls - callsBefore;
+        var wrote = result.People.Count(p => p.Messages.Count > 0);
+        var unresolved = result.People.Count(p => p.Status != "resolved");
+        var line = $"{wrote} of {result.People.Count} {(result.People.Count == 1 ? "person has" : "people have")} written to you since"
+                   + (unresolved > 0 ? $", {unresolved} not resolved" : "");
+        log($"written-since: {line}{Took(clock.Elapsed, calls, AwakeClock.AsleepNote(clock.Asleep))}");
+        if (args.Flag("--json"))
+        {
+            Print(host.Out, PyJson.Dump(WrittenSince.Json(result, clock.Elapsed.TotalSeconds, calls), 2, false));
+            return 0;
+        }
+        var zone = Clock.Provider.LocalTimeZone;
+        foreach (var p in result.People)
+        {
+            var who = p.Address is null ? p.Asked.Who : $"{p.Name ?? p.Address} <{p.Address}>";
+            var state = p.Status switch
+            {
+                "ambiguous" => "ambiguous: " + string.Join(", ", p.Candidates.Select(c => $"{c.Name} <{c.Address}>")),
+                "unresolved" => p.Reason switch
+                {
+                    "directory_unavailable" => "not resolved: the directory couldn't be read (give the address)",
+                    "invalid_address" => "not resolved: not an email address",
+                    _ => "not resolved: no one of that name in the directory (give the address)",
+                },
+                _ when p.Messages.Count == 0 => "nothing",
+                _ => $"{p.Messages.Count}{(p.More ? "+" : "")} email{(p.Messages.Count == 1 && !p.More ? "" : "s")}, newest "
+                     + $"{PyTime.Strftime(TimeZoneInfo.ConvertTimeFromUtc(p.Messages[0].Message.Utc, zone), "%a %d %b")}: {p.Messages[0].Message.Subject}",
+            };
+            Print(host.Out, $"  {who} since {p.Asked.Since}: {state}");
+        }
+        Print(host.Out, $"{line}{Took(clock.Elapsed, calls)}.");
         return 0;
     }
 

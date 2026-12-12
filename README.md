@@ -23,6 +23,7 @@ mail-triage deleted      # what the rules deleted since you last cleared the que
 mail-triage restore 7    # one of those back to the Inbox: a preview; --yes to move it (1.32.0)
 mail-triage summary      # one line for a session briefing: what's queued and deleted (--json: the counts)
 mail-triage threads --waiting-on them --json   # your own emails with no reply after 3 working days; reads only (1.44.0)
+mail-triage written-since --who "Alex Morgan" --since 2026-11-20 --json   # what someone has sent you since; reads only (1.46.0)
 mail-triage capabilities # what this version honours: pause, outbound-guard (1.45.0)
 ```
 
@@ -1128,11 +1129,14 @@ to the log file only, so `--json`'s output is the JSON alone.
       "message_id": "AAMkAG...",
       "internet_message_id": "<abc@mail.example.com>",
       "web_link": "https://outlook.office365.com/owa/?ItemID=...",
+      "from": {"name": "Alex Smith", "address": "alex@example.com"},
       "sent": "2026-12-07T10:00:00+00:00",
+      "asked": "2026-12-07",
       "quiet_working_days": 3,
       "to": [
         {"name": "Pat Lee", "address": "pat@example.com", "external": false, "directory": "person",
-         "contact_since": [{"channel": "mail", "when": "2026-12-08T09:00:00+00:00", "link": "https://...", "message_id": "<def@...>", "preview": "About the figures: ..."}]}
+         "contact_since": [{"channel": "mail", "when": "2026-12-08T09:00:00+00:00", "link": "https://...", "message_id": "<def@...>",
+                            "conversation_id": "AAQkAE...", "subject": "Figures", "preview": "About the figures: ...", "sensitive": false}]}
       ],
       "cc_count": 1,
       "external": false,
@@ -1153,14 +1157,113 @@ to the log file only, so `--json`'s output is the JSON alone.
 ```
 
 - `key` is the conversation id and the ask's internet message ID (the sent message's id that survives a move), joined
-  by `|`: a new message of yours in the thread is a new key. `sent` and every `when` are local time with the offset.
+  by `|`: a new message of yours in the thread is a new key. `sent` and every `when` are local time with the offset;
+  `asked` is `sent`'s local day. `from` is who sent the ask (you, as Sent Items has it).
 - `window.to` is the last day whose messages are quiet long enough; `window.days_off` is `calendar` or `weekends only`.
 - `directory` per person is `person` or `unknown` (outside your domains, or the directory unread; a group is left out,
   so never listed); the top-level `directory` is `checked`, `unavailable` or `not needed`.
 - `reply` is the first reply: `from` (`name`, `address`), `when`, `link`, `message_id`, and `by_asked` (one of the
   people in To). Every candidate is listed, replied or not, so a program can drop a proposal whose reply has landed.
-- `sensitive_why` is `personnel` or `never_terms`; then `text` and the contacts' `preview`s are null.
+- `sensitive_why` is `personnel` or `never_terms`; then `text` and the contacts' `preview`s are null. A contact's own
+  `sensitive` is true when its preview is withheld (the thread's, or its own subject or first words, matched).
 - `graph_calls` counts each request, each page and each request in a batch.
+
+## Who has written to you since: `written-since` (1.46.0)
+
+**For each person, with a date, the mail they've sent you since then**: for a program that asks, of every waiting-for
+(`[Waiting: Alex Morgan, ...]`), "has Alex written to you since it was raised?" (the right-hand kit's quiet-threads pack,
+for hand-added waiting-fors as well as its own). It **only reads**: the directory, for a name, and the person's mail.
+Nothing is written to the mailbox, nothing is sent, and nothing is stored; there's no run lock.
+
+```
+mail-triage written-since --who "Alex Morgan" --since 2026-11-20                 # a line per person, then the count
+mail-triage written-since --who "Alex Morgan" --since 2026-11-20 --who sam.rivers@example.com --since 2026-12-01 --json
+mail-triage written-since --who "Alex Morgan" --who "Sam Rivers" --since 2026-11-20   # one --since for all of them
+mail-triage written-since --in asked.json --json                                 # the list from a file
+```
+
+- **Who** is a full name, an address, or `Name <address>`. **A name is looked up in the directory** (`[threads]
+  lookup_scope`, as `threads` reads it): a display name equal to it (ignoring case) wins, else the one display name
+  starting with it. None is `unresolved` (`not_found`), several are `ambiguous` with up to ten `candidates`. When the
+  directory can't be read (not granted, or refused), every name is `unresolved` (`directory_unavailable`) and addresses
+  are still read. Someone outside the organisation needs their address.
+- **Since** is a date (`YYYY-MM-DD`, from the start of that day, local time) or an ISO time with its offset
+  (`2026-11-20T09:30:00+00:00`, or `Z`). Give one `--since` for each `--who`, in order, or one for all of them.
+- **`--in FILE`** is a JSON list instead: `[{"who": "Alex Morgan", "since": "2026-11-20", "key": "waiting#3"}, ...]`;
+  `key` is optional and comes back as it was given, so a caller can match each answer to its item. Not with `--who`.
+- **Each message** is from them, received since the date, in any folder (Deleted Items too), newest first, up to 25
+  (`more` says when there were others). **Left out, each counted under the person's `excluded`:** `automated` (an
+  automatic or rule reply, a delivery or read report, a recall, by message class), `meeting` (meeting requests,
+  updates, cancellations and responses, by Graph's type or the `IPM.Schedule.*` class), `draft`, and `own` (yours:
+  only when the person is you).
+- **A personnel or need-to-know message keeps its preview out:** a subject or preview matching `[threads]
+  personnel_patterns` or `never_terms` is `sensitive`, its `preview` null. The subject and link stay, as `threads`'
+  do.
+- **Exit codes:** 0 whatever was found (an unresolved or ambiguous person is in the output); 1 when the read failed
+  (a sign-in needed, or Graph still failing after the retries); 2 for a bad list (a missing `--since`, a date that
+  isn't one, `--in` that isn't the list above or isn't there), before anything is read.
+
+**The reads**, as GETs in Graph `/$batch` calls: one round for the names (the directory, with `lookup_scope`), then one
+for everyone's mail (Mail.Read: `from/emailAddress/address eq '...' and receivedDateTime ge ...`); a person given twice
+is read once, from the earlier date. A 429 that outlasts the batch's retries just after the laptop wakes is held and the
+read tried again quietly, as `threads`' is. Log lines go to the log file only, so `--json`'s output is the JSON alone.
+**No new consent**, and no settings of its own: it uses `[threads]`' `lookup_scope`, `personnel_patterns` and
+`never_terms`.
+
+```json
+{
+  "channel": "mail",
+  "today": "2026-12-12",
+  "directory": "checked",
+  "read": {"batched_requests": 3, "batch_rounds": 2},
+  "people": [
+    {
+      "key": "waiting#3",
+      "who": "Alex Morgan",
+      "since": "2026-11-20",
+      "status": "resolved",
+      "reason": null,
+      "name": "Alex Morgan",
+      "address": "alex.morgan@example.com",
+      "candidates": [],
+      "count": 1,
+      "more": false,
+      "messages": [
+        {
+          "received": "2026-12-01T10:30:00+00:00",
+          "subject": "Figures",
+          "conversation_id": "AAQkAD...",
+          "message_id": "AAMkAG...",
+          "internet_message_id": "<abc@mail.example.com>",
+          "web_link": "https://outlook.office365.com/owa/?ItemID=...",
+          "to_you": "to",
+          "preview": "Here are the figures you asked for.",
+          "sensitive": false,
+          "sensitive_why": null
+        }
+      ],
+      "excluded": {"automated": 1}
+    },
+    {
+      "key": null, "who": "Sam Rivers", "since": "2026-11-20", "status": "ambiguous", "reason": null, "name": null, "address": null,
+      "candidates": [{"name": "Sam Rivers", "address": "sam.rivers@example.com"}, {"name": "Sam Rivers", "address": "sam.rivers2@example.com"}],
+      "count": 0, "more": false, "messages": [], "excluded": {}
+    }
+  ],
+  "took_seconds": 1.4,
+  "graph_calls": 3
+}
+```
+
+- `people` is in the order given. `status` is `resolved`, `unresolved` or `ambiguous`; `reason` (unresolved only) is
+  `not_found`, `directory_unavailable` or `invalid_address`. `name` is the directory's, or for an address the name on
+  their mail (null if none came).
+- `since` is the date as given, or a time as local time with its offset; `received` is local time with the offset.
+- `to_you` is `to` (you're in To), `cc` (in CC) or `other` (neither: through a distribution list, or BCC); `unknown`
+  when the settings have no `email`.
+- `conversation_id` lets a caller tell a reply in a thread it's tracking (`threads`' `conversation_id`) from mail
+  about something else.
+- `graph_calls` counts each request in a batch.
 
 ## Sent Items: tidied by kind, never real mail
 

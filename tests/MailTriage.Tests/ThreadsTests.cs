@@ -450,6 +450,7 @@ public sealed class ThreadsTests : IDisposable
         Assert.Null(candidates["p"]["text"]);
         Assert.Equal("personnel", candidates["p"].Str("sensitive_why"));
         Assert.Null(candidates["p"]["to"]![0]!["contact_since"]![0]!["preview"]);
+        Assert.True(candidates["p"]["to"]![0]!["contact_since"]![0]!["sensitive"]!.GetValue<bool>());
         Assert.Null(candidates["n"]["text"]);
         Assert.Equal("never_terms", candidates["n"].Str("sensitive_why"));
         Assert.Equal("Your mid-year review", candidates["p"].Str("subject"));   // the subject stays, as the queue item's does
@@ -462,6 +463,7 @@ public sealed class ThreadsTests : IDisposable
         var graph = new Mailbox();
         graph.SentItems.Add(Sent("a", "ca", Monday, [Pat], Ask));
         graph.Threads["ca"] = [Sent("a", "ca", Monday, [Pat], Ask), Msg("a1", "ca", "2026-12-08T11:00:00Z", Sam)];
+        graph.FromPerson["pat@example.com"] = [Msg("p1", "other", "2026-12-08T09:00:00Z", Pat, subject: "Figures", preview: "Attached.")];
         var json = Threads.Json(Find(Config(), graph), 2.34, 7);
         Assert.Equal("them", json.Str("waiting_on"));
         Assert.Equal("2026-11-19", json.Get("window").Str("from"));
@@ -480,6 +482,13 @@ public sealed class ThreadsTests : IDisposable
         Assert.Equal("sam@example.com", c["reply"].Get("from").Str("address"));
         Assert.False(c["reply"]!["by_asked"]!.GetValue<bool>());
         Assert.NotNull(c["to"]![0]!["contact_since"]);
+        // 1.46.0: what the kit's quiet lane needs besides: who asked, the day asked, and each contact's thread and subject.
+        Assert.Equal("Alex Smith", c["from"].Str("name"));
+        Assert.Equal(Me, c["from"].Str("address"));
+        Assert.Equal("2026-12-07", c.Str("asked"));
+        var contact = c["to"]![0]!["contact_since"]![0]!.AsObject();
+        Assert.Equal(("other", "Figures", "Attached."), (contact.Str("conversation_id"), contact.Str("subject"), contact.Str("preview")));
+        Assert.False(contact["sensitive"]!.GetValue<bool>());
     }
 
     private static SettleOptions Settled(DateTime wakeUtc, Func<DateTime> utcNow, Action<TimeSpan> waited) => new()
