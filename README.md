@@ -1132,6 +1132,7 @@ to the log file only, so `--json`'s output is the JSON alone.
       "from": {"name": "Alex Smith", "address": "alex@example.com"},
       "sent": "2026-12-07T10:00:00+00:00",
       "asked": "2026-12-07",
+      "own_sent": ["2026-12-01", "2026-12-07"],
       "quiet_working_days": 3,
       "to": [
         {"name": "Pat Lee", "address": "pat@example.com", "external": false, "directory": "person",
@@ -1159,6 +1160,11 @@ to the log file only, so `--json`'s output is the JSON alone.
 - `key` is the conversation id and the ask's internet message ID (the sent message's id that survives a move), joined
   by `|`: a new message of yours in the thread is a new key. `sent` and every `when` are local time with the offset;
   `asked` is `sent`'s local day. `from` is who sent the ask (you, as Sent Items has it).
+- `own_sent` (1.47.0) is the local day of each message of yours in the conversation, oldest first, the ask included
+  (one message gives one date): drafts, automatic replies and meeting messages left out. It comes from the
+  conversation read already made for the reply check, so it costs no call, and it reaches back before the window: a
+  program asking "did I raise a waiting-for when I first asked?" (the kit's quiet-threads de-dup) measures from any of
+  them, not only the newest.
 - `window.to` is the last day whose messages are quiet long enough; `window.days_off` is `calendar` or `weekends only`.
 - `directory` per person is `person` or `unknown` (outside your domains, or the directory unread; a group is left out,
   so never listed); the top-level `directory` is `checked`, `unavailable` or `not needed`.

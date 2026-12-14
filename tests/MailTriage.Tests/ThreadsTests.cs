@@ -491,6 +491,35 @@ public sealed class ThreadsTests : IDisposable
         Assert.False(contact["sensitive"]!.GetValue<bool>());
     }
 
+    [Fact]
+    public void own_sent_lists_your_messages_in_the_conversation_oldest_first_without_drafts()
+    {
+        var graph = new Mailbox();
+        graph.SentItems.Add(Sent("a", "ca", Monday, [Pat], Ask));
+        graph.SentItems.Add(Sent("b", "cb", Monday, [Sam], Ask));
+        graph.Threads["ca"] =
+        [
+            Sent("a", "ca", Monday, [Pat], Ask),   // Graph doesn't order a conversation: the reader does
+            Msg("a0", "ca", "2026-11-26T09:00:00Z", ("Alex Smith", Me), subject: "Budget for Q1"),   // your first, before the window
+            Msg("p1", "ca", "2026-11-30T09:00:00Z", Pat),
+            Msg("a1", "ca", "2026-12-02T09:00:00Z", ("Alex Smith", Me), draft: true),   // a draft isn't sent
+            Msg("a2", "ca", "2026-12-03T09:00:00Z", ("Alex Smith", Me), "IPM.Note.Rules.OofTemplate.Microsoft"),   // nor an automatic reply
+        ];
+        graph.Threads["cb"] = [Sent("b", "cb", Monday, [Sam], Ask)];
+        var r = Find(Config(), graph);
+        var byId = r.Candidates.ToDictionary(c => c.MessageId);
+        Assert.Equal([new DateTime(2026, 11, 26, 9, 0, 0, DateTimeKind.Utc), new DateTime(2026, 12, 7, 10, 0, 0, DateTimeKind.Utc)],
+            byId["a"].OwnSentUtc.Select(d => DateTime.SpecifyKind(d, DateTimeKind.Utc)));
+        Assert.Single(byId["b"].OwnSentUtc);   // one message: one date, the ask's
+
+        var json = Threads.Json(r, 1, 1);
+        var a = json["candidates"]!.AsArray().Select(c => c!.AsObject()).Single(c => c.Str("message_id") == "a");
+        Assert.Equal(["2026-11-26", "2026-12-07"], a["own_sent"]!.AsArray().Select(d => d!.GetValue<string>()));
+        var b = json["candidates"]!.AsArray().Select(c => c!.AsObject()).Single(c => c.Str("message_id") == "b");
+        Assert.Equal(["2026-12-07"], b["own_sent"]!.AsArray().Select(d => d!.GetValue<string>()));
+        Assert.Equal("2026-12-07", b.Str("asked"));   // the rest unchanged
+    }
+
     private static SettleOptions Settled(DateTime wakeUtc, Func<DateTime> utcNow, Action<TimeSpan> waited) => new()
     {
         Settling = new Settling(new Wakes(wakeUtc), utcNow, TimeSpan.Zero),

@@ -160,6 +160,10 @@ public sealed class ThreadCandidate
     public ThreadMessage? Reply { get; set; }
     public bool ReplyByAsked { get; set; }
 
+    /// <summary>When you sent each of your messages in the conversation (1.47.0), oldest first, this ask included; drafts,
+    /// automatic messages and meeting messages left out. From the conversation read already made, so no extra call.</summary>
+    public List<DateTime> OwnSentUtc { get; set; } = [];
+
     public string ConversationId => Message.StrOr("conversationId");
     public string MessageId => Message.Req("id");
     public string? InternetMessageId => Message.Str("internetMessageId");
@@ -477,6 +481,10 @@ public static class Threads
                 result.Exclude("replaced");
                 continue;
             }
+            c.OwnSentUtc = [.. threads.GetValueOrDefault(c.ConversationId, [])
+                .Where(x => own.Contains(x.FromAddress) && !x.IsDraft && !x.IsAutomated && !x.IsMeeting && x.Utc <= c.SentUtc
+                            && x.Id != c.MessageId && (c.InternetMessageId is null || x.InternetMessageId != c.InternetMessageId))
+                .Select(x => x.Utc).Append(c.SentUtc).Order()];
             var askedAddresses = c.To.Select(p => p.Address).ToHashSet(StringComparer.OrdinalIgnoreCase);
             c.AutoReplied = later.Any(x => x.IsAutomated && askedAddresses.Contains(x.FromAddress));
             var replies = later.Where(x => !own.Contains(x.FromAddress) && !x.IsAutomated && !x.IsMeeting && x.FromAddress.Length > 0).ToList();
@@ -610,6 +618,7 @@ public static class Threads
                 ["from"] = Person(c.Message.Get("from").Get("emailAddress").StrOr("name"), c.Message.Get("from").Get("emailAddress").StrOr("address").ToLowerInvariant()),
                 ["sent"] = Local(c.SentUtc),
                 ["asked"] = PyTime.Iso(DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(c.SentUtc, Clock.Provider.LocalTimeZone))),
+                ["own_sent"] = J.Array(c.OwnSentUtc.Select(u => PyTime.Iso(DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(u, Clock.Provider.LocalTimeZone))))),
                 ["quiet_working_days"] = c.QuietWorkingDays,
                 ["to"] = to,
                 ["cc_count"] = c.CcCount,
